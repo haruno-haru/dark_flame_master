@@ -368,208 +368,14 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
     q2_shortlist = compute_q2_shortlist_meta(plan.ops, dims_tuple)
     gdn_chunk = compute_gdn_chunk_meta(plan.ops, dims_tuple)
 
-    {gemm_splitk, gemm_mixed_splitk} =
-      compute_gemm_splitk_meta(plan.ops, dims_tuple, gpu_core_count)
+    {qmm_splitk, gemm_splitk, gemm_mixed_splitk} =
+      compute_splitk_meta(plan.ops, dims_tuple, plan.aliases, staged_w4_ok?, gpu_core_count)
 
-    {fa_splits, fd_gqa_splits, arg_splits, moe_routes, block_scores, qmm_splitk, topk_radix} =
-      Enum.reduce(plan.ops, {%{}, %{}, %{}, %{}, %{}, %{}, %{}}, fn
-        {:qmm, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
-          m = eval_dim(s.m, dims_tuple)
-          n = eval_dim(s.n, dims_tuple)
-          k = eval_dim(s.k, dims_tuple)
-          {_xr, x_off_expr} = Lower.resolve_alias_chain(s.x_id, plan.aliases)
-          {_wr, w_off_expr} = Lower.resolve_alias_chain(s.w_id, plan.aliases)
-          x_off = eval_dim(x_off_expr, dims_tuple)
-          w_off = eval_dim(w_off_expr, dims_tuple)
+    moe_routes = compute_moe_route_meta(plan.ops, dims_tuple, staged_w4_ok?)
+    topk_radix = compute_topk_radix_meta(plan.ops, dims_tuple)
 
-          sk_entry =
-            if staged_w4_ok? and s.bits == 4 and s.type in [{:bf, 16}, {:f, 16}] and
-                 s.group_size == 64 and s.has_bias? and m > 8 and n >= 1 and k >= 2048 and
-                 rem(k, 64) == 0 and rem(x_off, 8) == 0 and rem(w_off, 16) == 0 and
-                 m <= max_i32() and n <= max_i32() and k <= max_i32() and m * n <= 262_144 do
-              base_tgs = ceil_div(n, 64) * ceil_div(m, 64)
-              target_tgs = max(gpu_core_count * 4, 48)
-
-              if base_tgs < target_tgs do
-                k_tiles = div(k, 64)
-                target_sk = ceil_div(target_tgs, max(base_tgs, 1))
-                max_sk_k = div(k_tiles, 8)
-                max_sk_mem = div(8_388_608, max(m * n * 4, 1))
-                sk = min(min(target_sk, 16), min(max_sk_k, max_sk_mem))
-                if sk >= 2, do: {sk, sk * m * n * 4}, else: {1, 0}
-              else
-                {1, 0}
-              end
-            else
-              {1, 0}
-            end
-
-          {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, Map.put(sk_acc, s.out_id, sk_entry), tk_acc}
-
-        {:flash_attention, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
-          s_q = eval_dim(s.s_q, dims_tuple)
-          s_kv = eval_dim(s.s_kv, dims_tuple)
-          b = eval_dim(s.b, dims_tuple)
-
-          can_prefill_d256? =
-            s.d == 256 and s.type in [{:bf, 16}, {:f, 16}] and prefill_nax_ok? and
-              (not s.causal? or s_kv >= s_q) and s_q <= max_i32() and s_kv <= max_i32()
-
-          use_decode? =
-            s_q <= 8 or
-              not (s.d in [64, 128] or can_prefill_d256?) or
-              (s.type in [{:bf, 16}, {:f, 16}] and not prefill_nax_ok?)
-
-          splits = if use_decode?, do: Attention.choose_fd_splits(s, s_kv), else: 0
-
-          tmp_bytes =
-            if splits > 1 and b > 0 and s_q > 0 and s_kv > 0 do
-              rows = b * s.h_q * s_q
-              po_len = rows * splits * s.d * 4
-              pml_len = rows * splits * 2 * 4
-              po_stride = align256(po_len)
-              pml_stride = align256(pml_len)
-              {po_len, po_stride, pml_len, po_stride + pml_stride}
-            else
-              {0, 0, 0, 0}
-            end
-
-          {Map.put(fa_acc, s.id, {use_decode?, splits, tmp_bytes}), gqa_acc, arg_acc, moe_acc,
-           bs_acc, sk_acc, tk_acc}
-
-        {:flash_gqa, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
-          b = eval_dim(s.b, dims_tuple)
-          s_q = eval_dim(s.s_q, dims_tuple)
-          cap = eval_dim(s.capacity, dims_tuple)
-          sel_len = eval_dim(s.sel_len, dims_tuple)
-
-          use_prefill_d256? =
-            s.d == 256 and s.type in [{:bf, 16}, {:f, 16}] and prefill_nax_ok? and
-              not Map.get(s, :tree_mask?, false) and
-              not (s.has_mask? and not s.sparse?) and
-              s_q > 8 and s_q <= max_i32() and cap <= max_i32()
-
-          pos_static = eval_dim(s.pos_static, dims_tuple)
-
-          splits =
-            if use_prefill_d256?,
-              do: 0,
-              else: Attention.choose_fd_gqa_splits(s, b, s_q, cap, sel_len, pos_static)
-
-          tmp_bytes =
-            if splits > 1 and b > 0 and s_q > 0 and cap > 0 do
-              rows = b * s.h_q * s_q
-              po_len = rows * splits * s.d * 4
-              pml_len = rows * splits * 2 * 4
-              po_stride = align256(po_len)
-              pml_stride = align256(pml_len)
-              {po_len, po_stride, pml_len, po_stride + pml_stride}
-            else
-              {0, 0, 0, 0}
-            end
-
-          {fa_acc, Map.put(gqa_acc, s.out_id, {use_prefill_d256?, splits, tmp_bytes}), arg_acc,
-           moe_acc, bs_acc, sk_acc, tk_acc}
-
-        {:block_sparse_select, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
-          b = eval_dim(s.b, dims_tuple)
-          t = eval_dim(s.t, dims_tuple)
-          cap = eval_dim(s.capacity, dims_tuple)
-          max_blocks = if cap >= s.compress_ratio, do: div(cap, s.compress_ratio), else: 0
-          sc_len = if b > 0 and t > 0 and max_blocks > 0, do: b * t * max_blocks * 4, else: 0
-
-          {fa_acc, gqa_acc, arg_acc, moe_acc, Map.put(bs_acc, s.out_id, {max_blocks, sc_len}),
-           sk_acc, tk_acc}
-
-        {:arg_reduce, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
-          outer = eval_dim(s.outer_size, dims_tuple)
-          red = eval_dim(s.red_size, dims_tuple)
-
-          entry =
-            if outer > 0 and outer <= 16 and red >= 8192 do
-              splits = min(64, max(2, ceil_div(red, 2048)))
-              pv_len = outer * splits * 8
-              pi_len = outer * splits * 8
-              pv_stride = align256(pv_len)
-              pi_stride = align256(pi_len)
-              {splits, pv_len, pv_stride, pi_len, pv_stride + pi_stride}
-            else
-              {1, 0, 0, 0, 0}
-            end
-
-          {fa_acc, gqa_acc, Map.put(arg_acc, s.id, entry), moe_acc, bs_acc, sk_acc, tk_acc}
-
-        {:moe_route_plan, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
-          pairs = eval_dim(s.pairs, dims_tuple)
-          e = eval_dim(s.e, dims_tuple)
-
-          eval_t_dims =
-            s.t_dims
-            |> Enum.map(&eval_dim(&1, dims_tuple))
-            |> Enum.filter(&(&1 > 0))
-
-          use_prefill? =
-            staged_w4_ok? and e > 0 and e <= 1024 and pairs > 0 and
-              if eval_t_dims != [] do
-                pairs > 256 or Enum.any?(eval_t_dims, &(ceil_div(pairs, &1) > 8))
-              else
-                pairs > 64
-              end
-
-          entry =
-            if use_prefill? do
-              bm = if pairs < 12 * e, do: 16, else: 32
-              max_tiles = div(pairs, bm) + e + 1
-              sp_len = pairs * 4
-              sp_stride = align256(sp_len)
-              td_len = max_tiles * 16
-              td_stride = align256(td_len)
-              tot = sp_stride + td_stride + 256
-              {true, bm, max_tiles, sp_len, sp_stride, td_len, td_stride, tot}
-            else
-              {false, 0, 0, 0, 0, 0, 0, 0}
-            end
-
-          {fa_acc, gqa_acc, arg_acc, Map.put(moe_acc, s.id, entry), bs_acc, sk_acc, tk_acc}
-
-        {:top_k_norm, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
-          rows = eval_dim(s.rows, dims_tuple)
-          cols = eval_dim(s.cols, dims_tuple)
-          k = eval_dim(s.k, dims_tuple)
-
-          entry =
-            if rows > 0 and rows <= 4096 and cols >= k and k >= 1 and k <= 64 and
-                 (cols >= 2048 or k > 32) do
-              splits =
-                cond do
-                  cols < 4096 -> 1
-                  rows == 1 -> 64
-                  rows <= 4 -> 32
-                  rows <= 8 -> 16
-                  rows <= 32 -> 8
-                  true -> 1
-                end
-
-              cand_cap = max(512, splits * k)
-              hist_len = rows * 2048 * 4
-              hist_stride = align256(hist_len)
-              cnt_len = rows * 4
-              cnt_stride = align256(cnt_len)
-              cand_len = rows * cand_cap * 4
-              cand_stride = align256(cand_len)
-              tot = hist_stride + cnt_stride + cand_stride * 2
-
-              {true, splits, cand_cap, hist_len, hist_stride, cnt_len, cnt_stride, cand_len,
-               cand_stride, tot}
-            else
-              {false, 0, 0, 0, 0, 0, 0, 0, 0, 0}
-            end
-
-          {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, Map.put(tk_acc, s.val_id, entry)}
-
-        _, acc ->
-          acc
-      end)
+    {fa_splits, fd_gqa_splits, arg_splits, block_scores} =
+      compute_attn_arg_meta(plan.ops, dims_tuple, prefill_nax_ok?)
 
     moe_glu_split =
       compute_moe_glu_split_meta(plan.ops, dims_tuple, moe_routes, gpu_core_count)
@@ -597,8 +403,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
               tot
 
             {:moe_route_tmp, rid} ->
-              {_, _, _, _, _, _, _, tot} = Map.fetch!(moe_routes, rid)
-              tot
+              Map.fetch!(moe_routes, rid).total_bytes
 
             {:qmm_splitk_tmp, oid} ->
               {_sk, tot} = Map.fetch!(qmm_splitk, oid)
@@ -613,8 +418,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
               tot
 
             {:topk_radix_tmp, oid} ->
-              {_, _, _, _, _, _, _, _, _, tot} = Map.fetch!(topk_radix, oid)
-              tot
+              Map.fetch!(topk_radix, oid).total_bytes
 
             {:q2_shortlist_tmp, oid} ->
               {_, _, _, _, tot} = Map.fetch!(q2_shortlist, oid)
@@ -733,11 +537,262 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
     end
   end
 
-  defp compute_gemm_splitk_meta(ops, dims_tuple, gpu_core_count) do
+  @disabled_moe_route %{
+    enabled?: false,
+    bm: 0,
+    max_tiles: 0,
+    sp_off: 0,
+    sp_len: 0,
+    td_off: 0,
+    td_len: 0,
+    nt_off: 0,
+    total_bytes: 0
+  }
+
+  @disabled_topk_radix %{
+    enabled?: false,
+    splits: 0,
+    cand_cap: 0,
+    hist_off: 0,
+    hist_len: 0,
+    cnt_off: 0,
+    cnt_len: 0,
+    cv_off: 0,
+    ci_off: 0,
+    cand_len: 0,
+    total_bytes: 0
+  }
+
+  defp compute_attn_arg_meta(ops, dims_tuple, prefill_nax_ok?) do
+    Enum.reduce(ops, {%{}, %{}, %{}, %{}}, fn
+      {:flash_attention, s}, {fa_acc, gqa_acc, arg_acc, bs_acc} ->
+        s_q = eval_dim(s.s_q, dims_tuple)
+        s_kv = eval_dim(s.s_kv, dims_tuple)
+        b = eval_dim(s.b, dims_tuple)
+
+        can_prefill_d256? =
+          s.d == 256 and s.type in [{:bf, 16}, {:f, 16}] and prefill_nax_ok? and
+            (not s.causal? or s_kv >= s_q) and s_q <= max_i32() and s_kv <= max_i32()
+
+        use_decode? =
+          s_q <= 8 or
+            not (s.d in [64, 128] or can_prefill_d256?) or
+            (s.type in [{:bf, 16}, {:f, 16}] and not prefill_nax_ok?)
+
+        splits = if use_decode?, do: Attention.choose_fd_splits(s, s_kv), else: 0
+
+        tmp_bytes =
+          if splits > 1 and b > 0 and s_q > 0 and s_kv > 0 do
+            rows = b * s.h_q * s_q
+            po_len = rows * splits * s.d * 4
+            pml_len = rows * splits * 2 * 4
+            po_stride = align256(po_len)
+            pml_stride = align256(pml_len)
+            {po_len, po_stride, pml_len, po_stride + pml_stride}
+          else
+            {0, 0, 0, 0}
+          end
+
+        {Map.put(fa_acc, s.id, {use_decode?, splits, tmp_bytes}), gqa_acc, arg_acc, bs_acc}
+
+      {:flash_gqa, s}, {fa_acc, gqa_acc, arg_acc, bs_acc} ->
+        b = eval_dim(s.b, dims_tuple)
+        s_q = eval_dim(s.s_q, dims_tuple)
+        cap = eval_dim(s.capacity, dims_tuple)
+        sel_len = eval_dim(s.sel_len, dims_tuple)
+
+        use_prefill_d256? =
+          s.d == 256 and s.type in [{:bf, 16}, {:f, 16}] and prefill_nax_ok? and
+            not Map.get(s, :tree_mask?, false) and
+            not (s.has_mask? and not s.sparse?) and
+            s_q > 8 and s_q <= max_i32() and cap <= max_i32()
+
+        pos_static = eval_dim(s.pos_static, dims_tuple)
+
+        splits =
+          if use_prefill_d256?,
+            do: 0,
+            else: Attention.choose_fd_gqa_splits(s, b, s_q, cap, sel_len, pos_static)
+
+        tmp_bytes =
+          if splits > 1 and b > 0 and s_q > 0 and cap > 0 do
+            rows = b * s.h_q * s_q
+            po_len = rows * splits * s.d * 4
+            pml_len = rows * splits * 2 * 4
+            po_stride = align256(po_len)
+            pml_stride = align256(pml_len)
+            {po_len, po_stride, pml_len, po_stride + pml_stride}
+          else
+            {0, 0, 0, 0}
+          end
+
+        {fa_acc, Map.put(gqa_acc, s.out_id, {use_prefill_d256?, splits, tmp_bytes}), arg_acc,
+         bs_acc}
+
+      {:block_sparse_select, s}, {fa_acc, gqa_acc, arg_acc, bs_acc} ->
+        b = eval_dim(s.b, dims_tuple)
+        t = eval_dim(s.t, dims_tuple)
+        cap = eval_dim(s.capacity, dims_tuple)
+        max_blocks = if cap >= s.compress_ratio, do: div(cap, s.compress_ratio), else: 0
+        sc_len = if b > 0 and t > 0 and max_blocks > 0, do: b * t * max_blocks * 4, else: 0
+
+        {fa_acc, gqa_acc, arg_acc, Map.put(bs_acc, s.out_id, {max_blocks, sc_len})}
+
+      {:arg_reduce, s}, {fa_acc, gqa_acc, arg_acc, bs_acc} ->
+        outer = eval_dim(s.outer_size, dims_tuple)
+        red = eval_dim(s.red_size, dims_tuple)
+
+        entry =
+          if outer > 0 and outer <= 16 and red >= 8192 do
+            splits = min(64, max(2, ceil_div(red, 2048)))
+            pv_len = outer * splits * 8
+            pi_len = outer * splits * 8
+            pv_stride = align256(pv_len)
+            pi_stride = align256(pi_len)
+            {splits, pv_len, pv_stride, pi_len, pv_stride + pi_stride}
+          else
+            {1, 0, 0, 0, 0}
+          end
+
+        {fa_acc, gqa_acc, Map.put(arg_acc, s.id, entry), bs_acc}
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp compute_moe_route_meta(ops, dims_tuple, staged_w4_ok?) do
+    Enum.reduce(ops, %{}, fn
+      {:moe_route_plan, s}, acc ->
+        pairs = eval_dim(s.pairs, dims_tuple)
+        e = eval_dim(s.e, dims_tuple)
+
+        eval_t_dims =
+          s.t_dims
+          |> Enum.map(&eval_dim(&1, dims_tuple))
+          |> Enum.filter(&(&1 > 0))
+
+        use_prefill? =
+          staged_w4_ok? and e > 0 and e <= 1024 and pairs > 0 and
+            if eval_t_dims != [] do
+              pairs > 256 or Enum.any?(eval_t_dims, &(ceil_div(pairs, &1) > 8))
+            else
+              pairs > 64
+            end
+
+        entry =
+          if use_prefill? do
+            bm = if pairs < 12 * e, do: 16, else: 32
+            max_tiles = div(pairs, bm) + e + 1
+            sp_len = pairs * 4
+            sp_stride = align256(sp_len)
+            td_len = max_tiles * 16
+            td_stride = align256(td_len)
+            nt_off = sp_stride + td_stride
+
+            %{
+              enabled?: true,
+              bm: bm,
+              max_tiles: max_tiles,
+              sp_off: 0,
+              sp_len: sp_len,
+              td_off: sp_stride,
+              td_len: td_len,
+              nt_off: nt_off,
+              total_bytes: nt_off + 256
+            }
+          else
+            @disabled_moe_route
+          end
+
+        Map.put(acc, s.id, entry)
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp compute_topk_radix_meta(ops, dims_tuple) do
+    Enum.reduce(ops, %{}, fn
+      {:top_k_norm, s}, acc ->
+        rows = eval_dim(s.rows, dims_tuple)
+        cols = eval_dim(s.cols, dims_tuple)
+        k = eval_dim(s.k, dims_tuple)
+
+        entry =
+          if rows > 0 and rows <= 4096 and cols >= k and k >= 1 and k <= 64 and
+               (cols >= 2048 or k > 32) do
+            splits =
+              cond do
+                cols < 4096 -> 1
+                rows == 1 -> 64
+                rows <= 4 -> 32
+                rows <= 8 -> 16
+                rows <= 32 -> 8
+                true -> 1
+              end
+
+            cand_cap = max(512, splits * k)
+            hist_len = rows * 2048 * 4
+            hist_stride = align256(hist_len)
+            cnt_len = rows * 4
+            cnt_stride = align256(cnt_len)
+            cand_len = rows * cand_cap * 4
+            cand_stride = align256(cand_len)
+            cnt_off = hist_stride
+            cv_off = cnt_off + cnt_stride
+            ci_off = cv_off + cand_stride
+
+            %{
+              enabled?: true,
+              splits: splits,
+              cand_cap: cand_cap,
+              hist_off: 0,
+              hist_len: hist_len,
+              cnt_off: cnt_off,
+              cnt_len: cnt_len,
+              cv_off: cv_off,
+              ci_off: ci_off,
+              cand_len: cand_len,
+              total_bytes: ci_off + cand_stride
+            }
+          else
+            @disabled_topk_radix
+          end
+
+        Map.put(acc, s.val_id, entry)
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp compute_splitk_meta(ops, dims_tuple, aliases, staged_w4_ok?, gpu_core_count) do
     target_tgs = max(gpu_core_count * 4, 48)
 
-    Enum.reduce(ops, {%{}, %{}}, fn
-      {:gemm, s}, {g_acc, gm_acc} ->
+    Enum.reduce(ops, {%{}, %{}, %{}}, fn
+      {:qmm, s}, {q_acc, g_acc, gm_acc} ->
+        m = eval_dim(s.m, dims_tuple)
+        n = eval_dim(s.n, dims_tuple)
+        k = eval_dim(s.k, dims_tuple)
+        {_xr, x_off_expr} = Lower.resolve_alias_chain(s.x_id, aliases)
+        {_wr, w_off_expr} = Lower.resolve_alias_chain(s.w_id, aliases)
+        x_off = eval_dim(x_off_expr, dims_tuple)
+        w_off = eval_dim(w_off_expr, dims_tuple)
+
+        entry =
+          if staged_w4_ok? and s.bits == 4 and s.type in [{:bf, 16}, {:f, 16}] and
+               s.group_size == 64 and s.has_bias? and m > 8 and n >= 1 and k >= 2048 and
+               rem(k, 64) == 0 and rem(x_off, 8) == 0 and rem(w_off, 16) == 0 and
+               m <= max_i32() and n <= max_i32() and k <= max_i32() and m * n <= 262_144 do
+            pick_splitk_budget(m, n, k, 64, 64, 64, target_tgs)
+          else
+            {1, 0}
+          end
+
+        {Map.put(q_acc, s.out_id, entry), g_acc, gm_acc}
+
+      {:gemm, s}, {q_acc, g_acc, gm_acc} ->
         m = eval_dim(s.m, dims_tuple)
         n = eval_dim(s.n, dims_tuple)
         k = eval_dim(s.k, dims_tuple)
@@ -750,14 +805,14 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
           if s.type in [{:bf, 16}, {:f, 16}] and not delegates_gemv? and batch == 1 and
                m > 0 and n > 0 and n <= 256 and k >= 2048 and
                m <= max_i32() and n <= max_i32() and k <= max_i32() and m * n <= 262_144 do
-            pick_gemm_splitk(m, n, k, 64, 64, 64, target_tgs)
+            pick_splitk_budget(m, n, k, 64, 64, 64, target_tgs)
           else
             {1, 0}
           end
 
-        {Map.put(g_acc, s.out_id, entry), gm_acc}
+        {q_acc, Map.put(g_acc, s.out_id, entry), gm_acc}
 
-      {:gemm_mixed, s}, {g_acc, gm_acc} ->
+      {:gemm_mixed, s}, {q_acc, g_acc, gm_acc} ->
         m = eval_dim(s.m, dims_tuple)
         n = eval_dim(s.n, dims_tuple)
         k = eval_dim(s.k, dims_tuple)
@@ -768,19 +823,19 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
           if not use_gemv? and batch == 1 and m > 0 and n > 0 and n <= 256 and k >= 2048 and
                m <= max_i32() and n <= max_i32() and k <= max_i32() and m * n <= 262_144 do
             {bm, bn, bk} = if s.lhs_type == {:f, 32}, do: {32, 32, 32}, else: {64, 64, 64}
-            pick_gemm_splitk(m, n, k, bm, bn, bk, target_tgs)
+            pick_splitk_budget(m, n, k, bm, bn, bk, target_tgs)
           else
             {1, 0}
           end
 
-        {g_acc, Map.put(gm_acc, s.out_id, entry)}
+        {q_acc, g_acc, Map.put(gm_acc, s.out_id, entry)}
 
       _, acc ->
         acc
     end)
   end
 
-  defp pick_gemm_splitk(m, n, k, bm, bn, bk, target_tgs) do
+  defp pick_splitk_budget(m, n, k, bm, bn, bk, target_tgs) do
     base_tgs = ceil_div(n, bn) * ceil_div(m, bm)
 
     if base_tgs < target_tgs do
@@ -866,7 +921,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
 
         entry =
           case route_entry do
-            {true, 16, _, _, _, _, _, _}
+            %{enabled?: true, bm: 16}
             when wide_die? and not forced_glu? and s.paired? ->
               m = eval_dim(s.m, dims_tuple)
               k_top = eval_dim(s.k_top, dims_tuple)

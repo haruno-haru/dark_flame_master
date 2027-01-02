@@ -32,16 +32,13 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
           part_w = make_arg(space_scratch(), arg_write(), 0, part_off, part_len)
           part_r = make_arg(space_scratch(), arg_read(), 0, part_off, part_len)
 
-          {part_kid, red_kid, red_inpl} =
+          part_kid =
             case s.type do
-              {:bf, 16} ->
-                {k_qmm_w4_nax_staged64_part_bf16(), k_splitk_reduce_bf16(),
-                 k_splitk_reduce_bf16_inplace()}
-
-              {:f, 16} ->
-                {k_qmm_w4_nax_staged64_part_f16(), k_splitk_reduce_f16(),
-                 k_splitk_reduce_f16_inplace()}
+              {:bf, 16} -> k_qmm_w4_nax_staged64_part_bf16()
+              {:f, 16} -> k_qmm_w4_nax_staged64_part_f16()
             end
+
+          {red_kid, red_inpl} = select_splitk_reduce_kernel(s.type)
 
           part_args = [
             x_arg,
@@ -69,42 +66,18 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
               part_params
             )
 
-          total_elems = u32!(m * n)
-          red_gx = ceil_div(ceil_div(total_elems, 4), 256)
-          red_args = [part_r, res_arg, out_arg]
-
-          red_params =
-            <<total_elems::unsigned-little-32, u32!(sk)::unsigned-little-32,
-              bool_u32(has_res?)::unsigned-little-32, 0::unsigned-little-32,
-              0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
-              0::unsigned-little-32>>
-
           red_cmd =
-            if has_res? do
-              pack_cmd(
-                red_kid,
-                red_inpl,
-                1,
-                2,
-                flag_null_alias_a_on_inpl(),
-                {red_gx, 1, 1},
-                {256, 1, 1},
-                red_args,
-                red_params
-              )
-            else
-              pack_cmd(
-                red_kid,
-                no_inplace(),
-                no_alias(),
-                no_alias(),
-                0,
-                {red_gx, 1, 1},
-                {256, 1, 1},
-                red_args,
-                red_params
-              )
-            end
+            pack_splitk_reduce_cmd(
+              red_kid,
+              red_inpl,
+              m,
+              n,
+              sk,
+              has_res?,
+              part_r,
+              res_arg,
+              out_arg
+            )
 
           [part_cmd, red_cmd]
 
@@ -1395,6 +1368,13 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
         part_params
       )
 
+    red_cmd =
+      pack_splitk_reduce_cmd(red_kid, red_inpl, m, n, sk, has_res?, part_r, res_arg, out_arg)
+
+    [part_cmd, red_cmd]
+  end
+
+  defp pack_splitk_reduce_cmd(red_kid, red_inpl, m, n, sk, has_res?, part_r, res_arg, out_arg) do
     total_elems = u32!(m * n)
     red_gx = ceil_div(ceil_div(total_elems, 4), 256)
     red_args = [part_r, res_arg, out_arg]
@@ -1404,34 +1384,31 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
         bool_u32(has_res?)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
         0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
 
-    red_cmd =
-      if has_res? do
-        pack_cmd(
-          red_kid,
-          red_inpl,
-          1,
-          2,
-          flag_null_alias_a_on_inpl(),
-          {red_gx, 1, 1},
-          {256, 1, 1},
-          red_args,
-          red_params
-        )
-      else
-        pack_cmd(
-          red_kid,
-          no_inplace(),
-          no_alias(),
-          no_alias(),
-          0,
-          {red_gx, 1, 1},
-          {256, 1, 1},
-          red_args,
-          red_params
-        )
-      end
-
-    [part_cmd, red_cmd]
+    if has_res? do
+      pack_cmd(
+        red_kid,
+        red_inpl,
+        1,
+        2,
+        flag_null_alias_a_on_inpl(),
+        {red_gx, 1, 1},
+        {256, 1, 1},
+        red_args,
+        red_params
+      )
+    else
+      pack_cmd(
+        red_kid,
+        no_inplace(),
+        no_alias(),
+        no_alias(),
+        0,
+        {red_gx, 1, 1},
+        {256, 1, 1},
+        red_args,
+        red_params
+      )
+    end
   end
 
   defp select_gemm_part_kernel(false, {:bf, 16}, true), do: k_gemm_nt_bf16_part()

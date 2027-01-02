@@ -270,61 +270,18 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
   end
 
   defp lower_stage({:dot, st}, _all_nodes, _aliases, _input_slots) do
-    case classify_dense_gemm(st) do
-      {:ok, spec} ->
-        {:ops, [{:gemm, Map.put(spec, :res_id, nil)}]}
-
-      :unsupported ->
-        case classify_mixed_gemm(st) do
-          {:ok, spec} ->
-            {:ops, [{:gemm_mixed, Map.put(spec, :res_id, nil)}]}
-
-          :unsupported ->
-            case classify_gemm_v2(st) do
-              {:ok, spec} -> {:ops, [{:gemm_v2, Map.put(spec, :res_id, nil)}]}
-              :unsupported -> :unsupported
-            end
-        end
+    case classify_gemm_dot(st) do
+      {:ok, tag, spec} -> {:ops, [{tag, Map.put(spec, :res_id, nil)}]}
+      :unsupported -> :unsupported
     end
   end
 
   defp lower_stage({:dot_fused, st}, all_nodes, _aliases, _input_slots) do
-    dot = st.dot
-
-    case classify_dense_gemm(%{dot | out_node: st.out_node}) do
-      {:ok, spec} ->
-        case extract_simple_residual_add(st, all_nodes) do
-          {:ok, res_id} ->
-            {:ops, [{:gemm, spec |> Map.put(:res_id, res_id) |> Map.put(:out_id, st.out_node)}]}
-
-          :unsupported ->
-            :unsupported
-        end
-
-      :unsupported ->
-        case classify_mixed_gemm(%{dot | out_node: st.out_node}) do
-          {:ok, spec} ->
-            case extract_simple_residual_add(st, all_nodes) do
-              {:ok, res_id} ->
-                {:ops,
-                 [
-                   {:gemm_mixed,
-                    spec |> Map.put(:res_id, res_id) |> Map.put(:out_id, st.out_node)}
-                 ]}
-
-              :unsupported ->
-                :unsupported
-            end
-
-          :unsupported ->
-            with {:ok, spec} <- classify_gemm_v2(%{dot | out_node: st.out_node}),
-                 {:ok, res_id} <- extract_simple_residual_add(st, all_nodes) do
-              {:ops,
-               [{:gemm_v2, spec |> Map.put(:res_id, res_id) |> Map.put(:out_id, st.out_node)}]}
-            else
-              _ -> :unsupported
-            end
-        end
+    with {:ok, tag, spec} <- classify_gemm_dot(%{st.dot | out_node: st.out_node}),
+         {:ok, res_id} <- extract_simple_residual_add(st, all_nodes) do
+      {:ops, [{tag, spec |> Map.put(:res_id, res_id) |> Map.put(:out_id, st.out_node)}]}
+    else
+      _ -> :unsupported
     end
   end
 
@@ -3069,143 +3026,45 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
   defp float_dtype_code({:f, 32}), do: 2
   defp float_dtype_code(_), do: nil
 
-  defp classify_mixed_gemm(st) do
-    with true <-
-           st.type == {:f, 32} and st.rhs_type in [{:bf, 16}, {:f, 16}] and
-             st.lhs_type in [{:f, 32}, st.rhs_type],
-         true <- length(st.c1) == 1 and length(st.c2) == 1,
-         true <- length(st.b1) == length(st.b2) do
-      dims1 = Tuple.to_list(st.lhs_shape)
-      dims2 = Tuple.to_list(st.rhs_shape)
-      r1 = length(dims1)
-      r2 = length(dims2)
-      nb = length(st.b1)
-      c1 = hd(st.c1)
-      c2 = hd(st.c2)
-
-      cond do
-        nb == 0 and r1 == 2 and r2 == 2 and c1 == 1 and c2 in [0, 1] ->
-          m = Enum.at(dims1, 0)
-          k = Enum.at(dims1, 1)
-          trans_b? = c2 == 1
-          n = if trans_b?, do: Enum.at(dims2, 0), else: Enum.at(dims2, 1)
-
-          {:ok,
-           %{
-             a_id: st.lhs,
-             b_id: st.rhs,
-             out_id: st.out_node,
-             lhs_type: st.lhs_type,
-             rhs_type: st.rhs_type,
-             type: st.type,
-             m: m,
-             n: n,
-             k: k,
-             trans_b?: trans_b?,
-             batch: 1
-           }}
-
-        nb >= 1 and st.b1 == Enum.to_list(0..(nb - 1)//1) and st.b2 == st.b1 and
-          r1 == nb + 2 and r2 == nb + 2 and c1 == nb + 1 and c2 in [nb, nb + 1] ->
-          batch = dims1 |> Enum.take(nb) |> Enum.reduce(1, &SymDim.mul(&2, &1))
-          m = Enum.at(dims1, nb)
-          k = Enum.at(dims1, nb + 1)
-          trans_b? = c2 == nb + 1
-          n = if trans_b?, do: Enum.at(dims2, nb), else: Enum.at(dims2, nb + 1)
-
-          {:ok,
-           %{
-             a_id: st.lhs,
-             b_id: st.rhs,
-             out_id: st.out_node,
-             lhs_type: st.lhs_type,
-             rhs_type: st.rhs_type,
-             type: st.type,
-             m: m,
-             n: n,
-             k: k,
-             trans_b?: trans_b?,
-             batch: batch
-           }}
-
-        true ->
-          :unsupported
-      end
-    else
-      _ -> :unsupported
-    end
+  defp gemm_v2_types?(st) do
+    (st.lhs_type in [{:f8_e4m3fn, 8}, {:f, 8}] and st.rhs_type == st.lhs_type and
+       st.type in @float_types) or
+      (st.lhs_type == {:s, 8} and st.rhs_type == {:s, 8} and st.type == {:s, 32})
   end
 
-  defp classify_dense_gemm(st) do
-    with true <- st.type in @float_types and st.lhs_type == st.type and st.rhs_type == st.type,
-         true <- length(st.c1) == 1 and length(st.c2) == 1,
-         true <- length(st.b1) == length(st.b2) do
-      dims1 = Tuple.to_list(st.lhs_shape)
-      dims2 = Tuple.to_list(st.rhs_shape)
-      r1 = length(dims1)
-      r2 = length(dims2)
-      nb = length(st.b1)
-      c1 = hd(st.c1)
-      c2 = hd(st.c2)
+  defp classify_gemm_dot(st) do
+    cond do
+      st.type in @float_types and st.lhs_type == st.type and st.rhs_type == st.type ->
+        with {:ok, geom} <- classify_gemm_geometry(st), do: {:ok, :gemm, geom}
 
-      cond do
-        nb == 0 and r1 == 2 and r2 == 2 and c1 == 1 and c2 in [0, 1] ->
-          m = Enum.at(dims1, 0)
-          k = Enum.at(dims1, 1)
-          trans_b? = c2 == 1
-          n = if trans_b?, do: Enum.at(dims2, 0), else: Enum.at(dims2, 1)
+      st.type == {:f, 32} and st.rhs_type in [{:bf, 16}, {:f, 16}] and
+          st.lhs_type in [{:f, 32}, st.rhs_type] ->
+        with {:ok, geom} <- classify_gemm_geometry(st) do
+          {:ok, :gemm_mixed, Map.merge(geom, %{lhs_type: st.lhs_type, rhs_type: st.rhs_type})}
+        end
 
-          {:ok,
-           %{
-             a_id: st.lhs,
-             b_id: st.rhs,
-             out_id: st.out_node,
-             type: st.type,
-             m: m,
-             n: n,
-             k: k,
-             trans_b?: trans_b?,
-             batch: 1
-           }}
+      gemm_v2_types?(st) ->
+        with {:ok, geom} <- classify_gemm_geometry(st) do
+          {:ok, :gemm_v2, Map.merge(geom, %{lhs_type: st.lhs_type, rhs_type: st.rhs_type})}
+        end
 
-        nb >= 1 and st.b1 == Enum.to_list(0..(nb - 1)//1) and st.b2 == st.b1 and
-          r1 == nb + 2 and r2 == nb + 2 and c1 == nb + 1 and c2 in [nb, nb + 1] ->
-          batch = dims1 |> Enum.take(nb) |> Enum.reduce(1, &SymDim.mul(&2, &1))
-          m = Enum.at(dims1, nb)
-          k = Enum.at(dims1, nb + 1)
-          trans_b? = c2 == nb + 1
-          n = if trans_b?, do: Enum.at(dims2, nb), else: Enum.at(dims2, nb + 1)
-
-          {:ok,
-           %{
-             a_id: st.lhs,
-             b_id: st.rhs,
-             out_id: st.out_node,
-             type: st.type,
-             m: m,
-             n: n,
-             k: k,
-             trans_b?: trans_b?,
-             batch: batch
-           }}
-
-        true ->
-          :unsupported
-      end
-    else
-      _ -> :unsupported
+      true ->
+        :unsupported
     end
   end
 
   defp classify_gemm_v2(st) do
-    fp8_ok? =
-      st.lhs_type in [{:f8_e4m3fn, 8}, {:f, 8}] and st.rhs_type == st.lhs_type and
-        st.type in @float_types
+    if gemm_v2_types?(st) do
+      with {:ok, geom} <- classify_gemm_geometry(st) do
+        {:ok, Map.merge(geom, %{lhs_type: st.lhs_type, rhs_type: st.rhs_type})}
+      end
+    else
+      :unsupported
+    end
+  end
 
-    int8_ok? = st.lhs_type == {:s, 8} and st.rhs_type == {:s, 8} and st.type == {:s, 32}
-
-    with true <- fp8_ok? or int8_ok?,
-         true <- length(st.c1) == 1 and length(st.c2) == 1,
+  defp classify_gemm_geometry(st) do
+    with true <- length(st.c1) == 1 and length(st.c2) == 1,
          true <- length(st.b1) == length(st.b2) do
       dims1 = Tuple.to_list(st.lhs_shape)
       dims2 = Tuple.to_list(st.rhs_shape)
@@ -3214,54 +3073,30 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
       nb = length(st.b1)
       c1 = hd(st.c1)
       c2 = hd(st.c2)
+      expected_b = if nb == 0, do: [], else: Enum.to_list(0..(nb - 1)//1)
 
-      cond do
-        nb == 0 and r1 == 2 and r2 == 2 and c1 == 1 and c2 in [0, 1] ->
-          m = Enum.at(dims1, 0)
-          k = Enum.at(dims1, 1)
-          trans_b? = c2 == 1
-          n = if trans_b?, do: Enum.at(dims2, 0), else: Enum.at(dims2, 1)
+      if st.b1 == expected_b and st.b2 == st.b1 and r1 == nb + 2 and r2 == nb + 2 and
+           c1 == nb + 1 and c2 in [nb, nb + 1] do
+        batch = dims1 |> Enum.take(nb) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+        m = Enum.at(dims1, nb)
+        k = Enum.at(dims1, nb + 1)
+        trans_b? = c2 == nb + 1
+        n = if trans_b?, do: Enum.at(dims2, nb), else: Enum.at(dims2, nb + 1)
 
-          {:ok,
-           %{
-             a_id: st.lhs,
-             b_id: st.rhs,
-             out_id: st.out_node,
-             lhs_type: st.lhs_type,
-             rhs_type: st.rhs_type,
-             type: st.type,
-             m: m,
-             n: n,
-             k: k,
-             trans_b?: trans_b?,
-             batch: 1
-           }}
-
-        nb >= 1 and st.b1 == Enum.to_list(0..(nb - 1)//1) and st.b2 == st.b1 and
-          r1 == nb + 2 and r2 == nb + 2 and c1 == nb + 1 and c2 in [nb, nb + 1] ->
-          batch = dims1 |> Enum.take(nb) |> Enum.reduce(1, &SymDim.mul(&2, &1))
-          m = Enum.at(dims1, nb)
-          k = Enum.at(dims1, nb + 1)
-          trans_b? = c2 == nb + 1
-          n = if trans_b?, do: Enum.at(dims2, nb), else: Enum.at(dims2, nb + 1)
-
-          {:ok,
-           %{
-             a_id: st.lhs,
-             b_id: st.rhs,
-             out_id: st.out_node,
-             lhs_type: st.lhs_type,
-             rhs_type: st.rhs_type,
-             type: st.type,
-             m: m,
-             n: n,
-             k: k,
-             trans_b?: trans_b?,
-             batch: batch
-           }}
-
-        true ->
-          :unsupported
+        {:ok,
+         %{
+           a_id: st.lhs,
+           b_id: st.rhs,
+           out_id: st.out_node,
+           type: st.type,
+           m: m,
+           n: n,
+           k: k,
+           trans_b?: trans_b?,
+           batch: batch
+         }}
+      else
+        :unsupported
       end
     else
       _ -> :unsupported

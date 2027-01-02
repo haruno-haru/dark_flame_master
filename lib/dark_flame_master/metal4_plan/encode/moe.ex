@@ -18,8 +18,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
       end
 
       case Map.get(ctx.topk_radix, s.val_id) do
-        {true, splits, cand_cap, hist_len, hist_stride, cnt_len, cnt_stride, cand_len,
-         cand_stride, _tot} ->
+        %{enabled?: true, splits: splits, cand_cap: cand_cap} = radix ->
           in_dtype =
             case s.in_type do
               {:bf, 16} -> 0
@@ -28,25 +27,25 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
             end
 
           {tmp_base, _} = Map.fetch!(ctx.scratch, {:topk_radix_tmp, s.val_id})
-          hist_off = tmp_base
-          cnt_off = hist_off + hist_stride
-          cv_off = cnt_off + cnt_stride
-          ci_off = cv_off + cand_stride
+          hist_off = tmp_base + radix.hist_off
+          cnt_off = tmp_base + radix.cnt_off
+          cv_off = tmp_base + radix.cv_off
+          ci_off = tmp_base + radix.ci_off
 
           in_r = resolve_buf(s.in_id, arg_read(), ctx)
           val_w = resolve_buf(s.val_id, arg_write(), ctx)
           idx_w = resolve_buf(s.idx_id, arg_write(), ctx)
 
-          hist_w = make_arg(space_scratch(), arg_write(), 0, hist_off, hist_len)
-          hist_rw = make_arg(space_scratch(), arg_rw(), 0, hist_off, hist_len)
-          hist_r = make_arg(space_scratch(), arg_read(), 0, hist_off, hist_len)
-          cnt_w = make_arg(space_scratch(), arg_write(), 0, cnt_off, cnt_len)
-          cnt_rw = make_arg(space_scratch(), arg_rw(), 0, cnt_off, cnt_len)
-          cnt_r = make_arg(space_scratch(), arg_read(), 0, cnt_off, cnt_len)
-          cv_w = make_arg(space_scratch(), arg_write(), 0, cv_off, cand_len)
-          cv_r = make_arg(space_scratch(), arg_read(), 0, cv_off, cand_len)
-          ci_w = make_arg(space_scratch(), arg_write(), 0, ci_off, cand_len)
-          ci_r = make_arg(space_scratch(), arg_read(), 0, ci_off, cand_len)
+          hist_w = make_arg(space_scratch(), arg_write(), 0, hist_off, radix.hist_len)
+          hist_rw = make_arg(space_scratch(), arg_rw(), 0, hist_off, radix.hist_len)
+          hist_r = make_arg(space_scratch(), arg_read(), 0, hist_off, radix.hist_len)
+          cnt_w = make_arg(space_scratch(), arg_write(), 0, cnt_off, radix.cnt_len)
+          cnt_rw = make_arg(space_scratch(), arg_rw(), 0, cnt_off, radix.cnt_len)
+          cnt_r = make_arg(space_scratch(), arg_read(), 0, cnt_off, radix.cnt_len)
+          cv_w = make_arg(space_scratch(), arg_write(), 0, cv_off, radix.cand_len)
+          cv_r = make_arg(space_scratch(), arg_read(), 0, cv_off, radix.cand_len)
+          ci_w = make_arg(space_scratch(), arg_write(), 0, ci_off, radix.cand_len)
+          ci_r = make_arg(space_scratch(), arg_read(), 0, ci_off, radix.cand_len)
 
           params =
             <<u32!(rows)::unsigned-little-32, u32!(cols)::unsigned-little-32,
@@ -227,10 +226,10 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
 
   def encode_op({:moe_route_plan, s}, ctx) do
     case Map.fetch!(ctx.moe_routes, s.id) do
-      {false, _, _, _, _, _, _, _} ->
+      %{enabled?: false} ->
         []
 
-      {true, bm, max_tiles, sp_len, sp_stride, td_len, td_stride, _tot} ->
+      %{enabled?: true, bm: bm, max_tiles: max_tiles} = route ->
         pairs = eval_dim(s.pairs, ctx.dims)
         e = eval_dim(s.e, ctx.dims)
 
@@ -238,10 +237,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
           throw(:metal4_encode_unsupported)
         end
 
-        {base, _} = Map.fetch!(ctx.scratch, {:moe_route_tmp, s.id})
-        sp_w = make_arg(space_scratch(), arg_write(), 0, base, sp_len)
-        td_w = make_arg(space_scratch(), arg_write(), 0, base + sp_stride, td_len)
-        nt_w = make_arg(space_scratch(), arg_write(), 0, base + sp_stride + td_stride, 4)
+        {sp_w, td_w, nt_w} = moe_route_scratch_args(s.id, route, arg_write(), ctx)
 
         args = [
           resolve_buf(s.rhs_idx_id, arg_read(), ctx),
@@ -296,8 +292,8 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
       s.x_mode == :broadcast_t and t_dim <= 0 ->
         throw(:metal4_encode_unsupported)
 
-      match?({true, _, _, _, _, _, _, _}, route_entry) ->
-        {true, bm, max_tiles, sp_len, sp_stride, td_len, td_stride, _tot} = route_entry
+      match?(%{enabled?: true}, route_entry) ->
+        %{bm: bm, max_tiles: max_tiles} = route_entry
 
         if max_tiles * 128 > 0xFFFF_FFFF do
           throw(:metal4_encode_unsupported)
@@ -319,10 +315,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
           throw(:metal4_encode_unsupported)
         end
 
-        {base, _} = Map.fetch!(ctx.scratch, {:moe_route_tmp, s.route_id})
-        sp_r = make_arg(space_scratch(), arg_read(), 0, base, sp_len)
-        td_r = make_arg(space_scratch(), arg_read(), 0, base + sp_stride, td_len)
-        nt_r = make_arg(space_scratch(), arg_read(), 0, base + sp_stride + td_stride, 4)
+        {sp_r, td_r, nt_r} = moe_route_scratch_args(s.route_id, route_entry, arg_read(), ctx)
 
         x_mode_code =
           case s.x_mode do
@@ -461,8 +454,8 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
       e <= 0 or k <= 0 or rem(k, k_align) != 0 or rem(k, gs) != 0 ->
         throw(:metal4_encode_unsupported)
 
-      match?({true, _, _, _, _, _, _, _}, route_entry) ->
-        {true, bm, max_tiles, sp_len, sp_stride, td_len, td_stride, _tot} = route_entry
+      match?(%{enabled?: true}, route_entry) ->
+        %{bm: bm, max_tiles: max_tiles} = route_entry
 
         if max_tiles * 128 > 0xFFFF_FFFF or m * k_top > max_i32() or k > max_i32() do
           throw(:metal4_encode_unsupported)
@@ -493,10 +486,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
             null_arg()
           end
 
-        {base, _} = Map.fetch!(ctx.scratch, {:moe_route_tmp, s.route_id})
-        sp_r = make_arg(space_scratch(), arg_read(), 0, base, sp_len)
-        td_r = make_arg(space_scratch(), arg_read(), 0, base + sp_stride, td_len)
-        nt_r = make_arg(space_scratch(), arg_read(), 0, base + sp_stride + td_stride, 4)
+        {sp_r, td_r, nt_r} = moe_route_scratch_args(s.route_id, route_entry, arg_read(), ctx)
 
         case Map.get(ctx.moe_glu_split, s.id) do
           {true, buf_len, buf_stride, _tot} ->
@@ -938,6 +928,16 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
           )
         ]
     end
+  end
+
+  defp moe_route_scratch_args(route_id, route, access, ctx) do
+    {base, _} = Map.fetch!(ctx.scratch, {:moe_route_tmp, route_id})
+
+    {
+      make_arg(space_scratch(), access, 0, base + route.sp_off, route.sp_len),
+      make_arg(space_scratch(), access, 0, base + route.td_off, route.td_len),
+      make_arg(space_scratch(), access, 0, base + route.nt_off, 4)
+    }
   end
 
   defp encode_gsize_code(32), do: 0
