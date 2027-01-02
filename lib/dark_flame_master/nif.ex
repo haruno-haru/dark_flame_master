@@ -779,6 +779,29 @@ defmodule DarkFlameMaster.NIF do
   def gpu_set_limits_async(_gpu_ctx, _memory_limit, _cache_limit, _ref),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec gpu_set_residency_cap(reference(), non_neg_integer()) :: :ok
+  def gpu_set_residency_cap(_gpu_ctx, _cap_bytes),
+    do: :erlang.nif_error(:nif_not_loaded)
+
+  @spec gpu_set_scratch_cap(reference(), non_neg_integer()) :: :ok | {:error, binary()}
+  def gpu_set_scratch_cap(gpu_ctx, cap_bytes) do
+    ref = make_ref()
+
+    case gpu_set_scratch_cap_async(gpu_ctx, cap_bytes, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_set_scratch_cap_async(_gpu_ctx, _cap_bytes, _ref),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   @spec gpu_counters(reference()) :: map()
   def gpu_counters(_gpu_ctx), do: :erlang.nif_error(:nif_not_loaded)
 

@@ -122,6 +122,8 @@ static ErlNifFunc nif_funcs[] = {
     {"gpu_clear_cache_async", 3, nif_gpu_clear_cache_async, 0},
     {"gpu_reset_peak_memory", 1, nif_gpu_reset_peak_memory, 0},
     {"gpu_set_limits_async", 4, nif_gpu_set_limits_async, 0},
+    {"gpu_set_residency_cap", 2, nif_gpu_set_residency_cap, 0},
+    {"gpu_set_scratch_cap_async", 3, nif_gpu_set_scratch_cap_async, 0},
     {"gpu_counters", 1, nif_gpu_counters, 0},
     {"gpu_memory_info_async", 2, nif_gpu_memory_info_async, 0},
     {"gpu_stream_count", 1, nif_gpu_stream_count, 0},

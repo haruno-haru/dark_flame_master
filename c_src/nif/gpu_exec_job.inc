@@ -699,6 +699,9 @@ static void dfm_gpu_exec_job(
             } else if (atomic_load_explicit(&s->completed_seq, memory_order_relaxed) < target) {
                 rc = gpu_sync_stream_to_seq(s, target);
             }
+            if (rc == 0 && s->inflight_q == DFM_Q_IDLE) {
+                maybe_trim_m4_scratch_stream(s);
+            }
             reply_val = (rc == 0)
                 ? g_atoms.ok
                 : make_error_tagged(reply_env, g_atoms.kernel_error, enif_make_int(reply_env, rc));
@@ -741,7 +744,7 @@ static void dfm_gpu_exec_job(
                                         d, bk->host_mem, bk->slab, bk->alloc_bytes, bk->host_cap,
                                         b->nbytes,
                                         (bk->alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u,
-                                        &bk->m4_buf, &binds[n_valid])) {
+                                        &bk->m4_buf, &bk->m4_resident, &binds[n_valid])) {
                                     n_valid++;
                                 } else {
                                     skipped++;
@@ -970,6 +973,7 @@ static void dfm_gpu_exec_job(
         case DFM_JOB_TRIM_POOL: {
             drain_retired_stream_ex(s, 0, defer_dlpack);
             trim_pool_to_limit(d);
+            maybe_trim_m4_scratch_stream(s);
             reply_val = g_atoms.ok;
             break;
         }
@@ -988,6 +992,11 @@ static void dfm_gpu_exec_job(
 
             int64_t pending_retire_bytes = atomic_load_explicit(&d->pending_retire_bytes, memory_order_relaxed);
             uint64_t pending_retire_kernels = atomic_load_explicit(&d->pending_retire_kernels_count, memory_order_relaxed);
+            uint64_t res_bytes = 0u, res_cap_m4 = 0u, res_overflow = 0u;
+            if (d->m4_ctx != NULL) {
+                dfm_m4_call_residency_stats(d->m4_ctx, &res_bytes, &res_cap_m4, &res_overflow);
+            }
+            (void)res_cap_m4;
 
             ERL_NIF_TERM keys[] = {
                 g_atoms.k_device_id,
@@ -998,6 +1007,11 @@ static void dfm_gpu_exec_job(
                 g_atoms.k_pending_retire_bytes,
                 g_atoms.k_pooled_bytes,
                 g_atoms.k_scratch_bytes,
+                g_atoms.k_m4_scratch_bytes,
+                g_atoms.k_scratch_cap_bytes,
+                g_atoms.k_residency_bytes,
+                g_atoms.k_residency_cap_bytes,
+                g_atoms.k_residency_overflow_count,
                 g_atoms.k_peak_bytes,
                 g_atoms.k_memory_limit,
                 g_atoms.k_cache_limit,
@@ -1021,6 +1035,11 @@ static void dfm_gpu_exec_job(
                 enif_make_int64(reply_env, pending_retire_bytes),
                 enif_make_int64(reply_env, pool_bytes),
                 enif_make_int64(reply_env, atomic_load_explicit(&d->scratch_bytes, memory_order_relaxed)),
+                enif_make_int64(reply_env, atomic_load_explicit(&d->m4_scratch_bytes, memory_order_relaxed)),
+                enif_make_int64(reply_env, atomic_load_explicit(&d->scratch_cap_bytes, memory_order_relaxed)),
+                enif_make_uint64(reply_env, res_bytes),
+                enif_make_int64(reply_env, atomic_load_explicit(&d->residency_cap_bytes, memory_order_relaxed)),
+                enif_make_uint64(reply_env, res_overflow),
                 enif_make_int64(reply_env, atomic_load_explicit(&d->peak_bytes, memory_order_relaxed)),
                 enif_make_int64(reply_env, atomic_load_explicit(&d->memory_limit, memory_order_relaxed)),
                 enif_make_int64(reply_env, atomic_load_explicit(&d->cache_limit, memory_order_relaxed)),

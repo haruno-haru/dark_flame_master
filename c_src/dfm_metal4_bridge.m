@@ -59,6 +59,9 @@ typedef struct DfmM4Residency {
     pthread_mutex_t lock;
     _Atomic int dirty;
     _Atomic uint64_t count;
+    _Atomic uint64_t bytes;
+    _Atomic uint64_t cap_bytes;                     /* 0 = unlimited */
+    _Atomic uint64_t overflow_count;
     _Atomic uint64_t last_renew_ns;
 } DfmM4Residency;
 
@@ -1281,6 +1284,9 @@ DfmM4Ctx *dfm_m4_ctx_create(
                         res->set = (void *)CFBridgingRetain(rset);
                         atomic_init(&res->dirty, 0);
                         atomic_init(&res->count, 0u);
+                        atomic_init(&res->bytes, 0u);
+                        atomic_init(&res->cap_bytes, 0u);
+                        atomic_init(&res->overflow_count, 0u);
                         atomic_init(&res->last_renew_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
                         ctx->residency = res;
                         if (ctx->counters) {
@@ -1840,11 +1846,12 @@ void dfm_m4_unwrap_buf(void *mtl_buf) {
     }
 }
 
-void dfm_m4_residency_add(DfmM4Ctx *ctx, void *mtl_buf) {
+int dfm_m4_residency_add(DfmM4Ctx *ctx, void *mtl_buf) {
     if (!ctx || !ctx->residency || mtl_buf == NULL || mtl_buf == DFM_M4_NOWRAP) {
-        return;
+        return 0;
     }
     DfmM4Residency *r = (DfmM4Residency *)ctx->residency;
+    int added = 0;
     if (@available(macOS 15.0, *)) {
         pthread_mutex_lock(&r->lock);
         if (r->set != NULL) {
@@ -1853,19 +1860,35 @@ void dfm_m4_residency_add(DfmM4Ctx *ctx, void *mtl_buf) {
                     (__bridge id<MTLResidencySet>)r->set;
                 __unsafe_unretained id<MTLBuffer> buf =
                     (__bridge id<MTLBuffer>)mtl_buf;
-                [rset addAllocation:buf];
-                uint64_t new_cnt =
-                    atomic_fetch_add_explicit(&r->count, 1u, memory_order_relaxed) + 1u;
-                atomic_store_explicit(&r->dirty, 1, memory_order_release);
-                if (ctx->counters) {
-                    atomic_store_explicit(
-                        &ctx->counters->residency_count, new_cnt, memory_order_relaxed
-                    );
+                if ([rset containsAllocation:buf]) {
+                    added = 1;
+                } else {
+                    uint64_t buf_len = (uint64_t)[buf length];
+                    uint64_t cap = atomic_load_explicit(&r->cap_bytes, memory_order_relaxed);
+                    uint64_t cur_bytes = atomic_load_explicit(&r->bytes, memory_order_relaxed);
+                    if (cap > 0u && (buf_len > cap || cur_bytes > cap - buf_len)) {
+                        atomic_fetch_add_explicit(&r->overflow_count, 1u, memory_order_relaxed);
+                        added = 0;
+                    } else {
+                        [rset addAllocation:buf];
+                        uint64_t new_cnt =
+                            atomic_fetch_add_explicit(&r->count, 1u, memory_order_relaxed) + 1u;
+                        uint64_t new_bytes = cur_bytes + buf_len;
+                        atomic_store_explicit(&r->bytes, new_bytes, memory_order_relaxed);
+                        atomic_store_explicit(&r->dirty, 1, memory_order_release);
+                        if (ctx->counters) {
+                            atomic_store_explicit(
+                                &ctx->counters->residency_count, new_cnt, memory_order_relaxed
+                            );
+                        }
+                        added = 1;
+                    }
                 }
             }
         }
         pthread_mutex_unlock(&r->lock);
     }
+    return added;
 }
 
 void dfm_m4_residency_remove(DfmM4Ctx *ctx, void *mtl_buf) {
@@ -1881,21 +1904,55 @@ void dfm_m4_residency_remove(DfmM4Ctx *ctx, void *mtl_buf) {
                     (__bridge id<MTLResidencySet>)r->set;
                 __unsafe_unretained id<MTLBuffer> buf =
                     (__bridge id<MTLBuffer>)mtl_buf;
-                [rset removeAllocation:buf];
-                [rset commit];
-                atomic_store_explicit(&r->dirty, 0, memory_order_release);
-                uint64_t prev = atomic_load_explicit(&r->count, memory_order_relaxed);
-                uint64_t new_cnt = (prev > 0u) ? (prev - 1u) : 0u;
-                atomic_store_explicit(&r->count, new_cnt, memory_order_relaxed);
-                if (ctx->counters) {
-                    atomic_store_explicit(
-                        &ctx->counters->residency_count, new_cnt, memory_order_relaxed
-                    );
+                if ([rset containsAllocation:buf]) {
+                    uint64_t buf_len = (uint64_t)[buf length];
+                    [rset removeAllocation:buf];
+                    [rset commit];
+                    atomic_store_explicit(&r->dirty, 0, memory_order_release);
+                    uint64_t prev = atomic_load_explicit(&r->count, memory_order_relaxed);
+                    uint64_t new_cnt = (prev > 0u) ? (prev - 1u) : 0u;
+                    atomic_store_explicit(&r->count, new_cnt, memory_order_relaxed);
+                    uint64_t prev_bytes = atomic_load_explicit(&r->bytes, memory_order_relaxed);
+                    uint64_t new_bytes = (prev_bytes >= buf_len) ? (prev_bytes - buf_len) : 0u;
+                    atomic_store_explicit(&r->bytes, new_bytes, memory_order_relaxed);
+                    if (ctx->counters) {
+                        atomic_store_explicit(
+                            &ctx->counters->residency_count, new_cnt, memory_order_relaxed
+                        );
+                    }
                 }
             }
         }
         pthread_mutex_unlock(&r->lock);
     }
+}
+
+void dfm_m4_residency_set_cap(DfmM4Ctx *ctx, uint64_t cap_bytes) {
+    if (!ctx || !ctx->residency) {
+        return;
+    }
+    DfmM4Residency *r = (DfmM4Residency *)ctx->residency;
+    pthread_mutex_lock(&r->lock);
+    atomic_store_explicit(&r->cap_bytes, cap_bytes, memory_order_relaxed);
+    pthread_mutex_unlock(&r->lock);
+}
+
+void dfm_m4_residency_stats(
+    const DfmM4Ctx *ctx,
+    uint64_t *out_bytes,
+    uint64_t *out_cap_bytes,
+    uint64_t *out_overflow_count
+) {
+    uint64_t b = 0u, cap = 0u, ov = 0u;
+    if (ctx != NULL && ctx->residency != NULL) {
+        const DfmM4Residency *r = (const DfmM4Residency *)ctx->residency;
+        b = atomic_load_explicit(&r->bytes, memory_order_relaxed);
+        cap = atomic_load_explicit(&r->cap_bytes, memory_order_relaxed);
+        ov = atomic_load_explicit(&r->overflow_count, memory_order_relaxed);
+    }
+    if (out_bytes) *out_bytes = b;
+    if (out_cap_bytes) *out_cap_bytes = cap;
+    if (out_overflow_count) *out_overflow_count = ov;
 }
 
 static void dfm_m4_residency_heartbeat(DfmM4Ctx *ctx, uint64_t now_ns) {

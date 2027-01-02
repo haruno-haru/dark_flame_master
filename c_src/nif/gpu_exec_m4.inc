@@ -29,6 +29,7 @@ static int dfm_m4_bind_owned_region_ex(
     int64_t logical_len,
     int is_persistent,
     void **io_m4_buf,
+    int *io_m4_resident,
     DfmM4BufBinding *out_bind
 ) {
     memset(out_bind, 0, sizeof(*out_bind));
@@ -73,10 +74,12 @@ static int dfm_m4_bind_owned_region_ex(
         if (wrapped != NULL) {
             *io_m4_buf = wrapped;
             if (is_persistent) {
-                dfm_m4_call_residency_add(d->m4_ctx, wrapped);
+                int resident = dfm_m4_call_residency_add(d->m4_ctx, wrapped);
+                if (io_m4_resident != NULL) *io_m4_resident = resident;
             }
         } else {
             *io_m4_buf = DFM_M4_NOWRAP;
+            if (io_m4_resident != NULL) *io_m4_resident = 0;
         }
     }
     if (*io_m4_buf == DFM_M4_NOWRAP) {
@@ -87,7 +90,7 @@ static int dfm_m4_bind_owned_region_ex(
     out_bind->logical_len = (uint64_t)logical_len;
     out_bind->mtl_cap = (uint64_t)cap_i;
     out_bind->supported = 1u;
-    out_bind->persistent = is_persistent ? 1u : 0u;
+    out_bind->persistent = (is_persistent && io_m4_resident != NULL && *io_m4_resident != 0) ? 1u : 0u;
     return 1;
 }
 
@@ -102,7 +105,7 @@ static int dfm_m4_bind_owned_region(
     DfmM4BufBinding *out_bind
 ) {
     return dfm_m4_bind_owned_region_ex(
-        d, host_mem, slab, alloc_bytes, host_cap_override, logical_len, 0, io_m4_buf, out_bind
+        d, host_mem, slab, alloc_bytes, host_cap_override, logical_len, 0, io_m4_buf, NULL, out_bind
     );
 }
 
@@ -352,7 +355,7 @@ static void dfm_gpu_exec_metal4_job(
                     pinned_ins[i]->alloc_bytes, pinned_ins[i]->host_cap,
                     in_bufs[i]->nbytes,
                     (pinned_ins[i]->alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u,
-                    &pinned_ins[i]->m4_buf, &in_binds[i])) {
+                    &pinned_ins[i]->m4_buf, &pinned_ins[i]->m4_resident, &in_binds[i])) {
                 pre_encode_err = DFM_M4_E_UNSUPPORTED;
                 alloc_ok = 0;
                 break;
@@ -565,6 +568,7 @@ static void dfm_gpu_exec_metal4_job(
                         if (s->m4_failed_seq == 0) {
                             s->inflight_q = DFM_Q_IDLE;
                             dfm_stream_set_completed_and_retired(s, ticket);
+                            maybe_trim_m4_scratch_stream(s);
                         }
                     } else {
                         s->inflight_q = DFM_Q_M4;
@@ -839,6 +843,10 @@ static void dfm_gpu_exec_metal4_job(
     reply_val = enif_make_tuple2(reply_env, g_atoms.ok, enif_make_list_from_array(reply_env, out_terms, out_len));
 
 finish:
+    if (stream_quiescent && s->inflight_q == DFM_Q_IDLE) {
+        maybe_trim_m4_scratch_stream(s);
+    }
+
     if (job->u.invoke.pinned_any) {
         pthread_mutex_lock(&d->retire_lock);
         for (unsigned int i = 0; i < in_len; i++) {

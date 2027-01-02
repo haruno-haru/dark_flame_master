@@ -49,8 +49,12 @@ typedef struct {
     void (*jit_release)(void *pso);
     void *(*wrap_host)(DfmM4Ctx *ctx, void *ptr, size_t length);
     void (*unwrap_buf)(void *mtl_buf);
-    void (*residency_add)(DfmM4Ctx *ctx, void *mtl_buf);
+    int (*residency_add)(DfmM4Ctx *ctx, void *mtl_buf);
     void (*residency_remove)(DfmM4Ctx *ctx, void *mtl_buf);
+    void (*residency_set_cap)(DfmM4Ctx *ctx, uint64_t cap_bytes);
+    void (*residency_stats)(
+        const DfmM4Ctx *ctx, uint64_t *out_bytes, uint64_t *out_cap_bytes, uint64_t *out_overflow_count
+    );
     void *(*alloc_buf)(DfmM4Ctx *ctx, size_t length);
     DfmM4Stream *(*stream_create)(DfmM4Ctx *ctx);
     void (*stream_destroy)(DfmM4Stream *stream);
@@ -233,14 +237,30 @@ static void *dfm_m4_call_wrap_host(DfmM4Ctx *ctx, void *ptr, size_t len) {
 static void dfm_m4_call_unwrap_buf(void *buf) {
     if (buf && buf != DFM_M4_NOWRAP && g_dfm_m4_test_ops.unwrap_buf) g_dfm_m4_test_ops.unwrap_buf(buf);
 }
-static void dfm_m4_call_residency_add(DfmM4Ctx *ctx, void *buf) {
+static int dfm_m4_call_residency_add(DfmM4Ctx *ctx, void *buf) {
     if (ctx && buf && buf != DFM_M4_NOWRAP && g_dfm_m4_test_ops.residency_add) {
-        g_dfm_m4_test_ops.residency_add(ctx, buf);
+        return g_dfm_m4_test_ops.residency_add(ctx, buf);
     }
+    return 0;
 }
 static void dfm_m4_call_residency_remove(DfmM4Ctx *ctx, void *buf) {
     if (ctx && buf && buf != DFM_M4_NOWRAP && g_dfm_m4_test_ops.residency_remove) {
         g_dfm_m4_test_ops.residency_remove(ctx, buf);
+    }
+}
+static void dfm_m4_call_residency_set_cap(DfmM4Ctx *ctx, uint64_t cap_bytes) {
+    if (ctx && g_dfm_m4_test_ops.residency_set_cap) {
+        g_dfm_m4_test_ops.residency_set_cap(ctx, cap_bytes);
+    }
+}
+static void dfm_m4_call_residency_stats(
+    const DfmM4Ctx *ctx, uint64_t *out_bytes, uint64_t *out_cap_bytes, uint64_t *out_overflow_count
+) {
+    if (out_bytes) *out_bytes = 0u;
+    if (out_cap_bytes) *out_cap_bytes = 0u;
+    if (out_overflow_count) *out_overflow_count = 0u;
+    if (ctx && g_dfm_m4_test_ops.residency_stats) {
+        g_dfm_m4_test_ops.residency_stats(ctx, out_bytes, out_cap_bytes, out_overflow_count);
     }
 }
 static void *dfm_m4_call_alloc_buf(DfmM4Ctx *ctx, size_t len) {
@@ -364,6 +384,8 @@ static int32_t dfm_m4_call_prefault_buffers(
 #define dfm_m4_call_unwrap_buf(buf)                     dfm_m4_unwrap_buf(buf)
 #define dfm_m4_call_residency_add(ctx, buf)             dfm_m4_residency_add(ctx, buf)
 #define dfm_m4_call_residency_remove(ctx, buf)          dfm_m4_residency_remove(ctx, buf)
+#define dfm_m4_call_residency_set_cap(ctx, cap)         dfm_m4_residency_set_cap(ctx, cap)
+#define dfm_m4_call_residency_stats(ctx, ob, oc, oo)    dfm_m4_residency_stats(ctx, ob, oc, oo)
 #define dfm_m4_call_alloc_buf(ctx, len)                 dfm_m4_alloc_buf(ctx, len)
 #define dfm_m4_call_stream_create(ctx)                  dfm_m4_stream_create(ctx)
 #define dfm_m4_call_stream_destroy(st)                  dfm_m4_stream_destroy(st)
@@ -461,8 +483,17 @@ static inline int32_t dfm_m4_call_jit_compile(
 static inline void dfm_m4_call_jit_release(void *pso) { (void)pso; }
 static inline void *dfm_m4_call_wrap_host(DfmM4Ctx *c, void *p, size_t l) { (void)c; (void)p; (void)l; return NULL; }
 static inline void dfm_m4_call_unwrap_buf(void *b) { (void)b; }
-static inline void dfm_m4_call_residency_add(DfmM4Ctx *c, void *b) { (void)c; (void)b; }
+static inline int dfm_m4_call_residency_add(DfmM4Ctx *c, void *b) { (void)c; (void)b; return 0; }
 static inline void dfm_m4_call_residency_remove(DfmM4Ctx *c, void *b) { (void)c; (void)b; }
+static inline void dfm_m4_call_residency_set_cap(DfmM4Ctx *c, uint64_t cap) { (void)c; (void)cap; }
+static inline void dfm_m4_call_residency_stats(
+    const DfmM4Ctx *c, uint64_t *ob, uint64_t *oc, uint64_t *oo
+) {
+    (void)c;
+    if (ob) *ob = 0u;
+    if (oc) *oc = 0u;
+    if (oo) *oo = 0u;
+}
 static inline void *dfm_m4_call_alloc_buf(DfmM4Ctx *c, size_t l) { (void)c; (void)l; return NULL; }
 static inline DfmM4Stream *dfm_m4_call_stream_create(DfmM4Ctx *c) { (void)c; return NULL; }
 static inline void dfm_m4_call_stream_destroy(DfmM4Stream *s) { (void)s; }

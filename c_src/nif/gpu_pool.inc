@@ -569,6 +569,7 @@ static int32_t free_m4_scratch_stream(DfmGpuStream *s) {
         s->m4_scratch = NULL;
         if (s->m4_scratch_bytes > 0) {
             int64_t mb = s->m4_scratch_bytes;
+            atomic_fetch_sub_explicit(&s->dev->m4_scratch_bytes, mb, memory_order_relaxed);
             atomic_fetch_sub_explicit(&s->dev->scratch_bytes, mb, memory_order_relaxed);
             atomic_fetch_sub_explicit(&s->dev->total_tracked_bytes, mb, memory_order_release);
             s->m4_scratch_bytes = 0;
@@ -580,6 +581,19 @@ static int32_t free_m4_scratch_stream(DfmGpuStream *s) {
         );
     }
     return 0;
+}
+
+/*
+ * Worker-only: releases an oversized transient Metal 4 scratch buffer back to
+ * the OS once the stream is quiescent and scratch_cap_bytes > 0 is configured.
+ * Zero overhead (single atomic load) when scratch_cap_bytes == 0 (unlimited).
+ */
+static void maybe_trim_m4_scratch_stream(DfmGpuStream *s) {
+    if (!s || s->m4_scratch == NULL) return;
+    int64_t cap = atomic_load_explicit(&s->dev->scratch_cap_bytes, memory_order_acquire);
+    if (cap <= 0 || s->m4_scratch_bytes <= cap) return;
+    if (s->inflight_q != DFM_Q_IDLE || s->m4_failed_seq != 0) return;
+    (void)free_m4_scratch_stream(s);
 }
 
 static int32_t free_scratch_stream(DfmGpuStream *s) {

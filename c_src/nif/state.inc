@@ -95,6 +95,7 @@ typedef struct DfmGpuBacking {
     struct DfmGpuBacking *next;
     void *m4_buf;           /* Standalone OWNED retained id<MTLBuffer> (or DFM_M4_NOWRAP) */
     int64_t host_cap;       /* Page-aligned capacity of standalone host_mem (0 if slab/discrete) */
+    int m4_resident;        /* Worker-only: 1 iff m4_buf is in device persistent residency set */
 } DfmGpuBacking;
 
 #define DFM_CAP_WRITER_WAIT          (1u << 30)
@@ -340,6 +341,8 @@ struct DfmGpuDevice {
 
     _Atomic int64_t memory_limit;
     _Atomic int64_t cache_limit;
+    _Atomic int64_t residency_cap_bytes;
+    _Atomic int64_t scratch_cap_bytes;
     _Atomic int64_t pinned_staging_threshold;
     _Atomic int64_t pinned_staging_chunk_bytes;
 
@@ -359,6 +362,7 @@ struct DfmGpuDevice {
     _Atomic int64_t retired_bytes;
     _Atomic int64_t pending_retire_bytes;
     _Atomic int64_t scratch_bytes;
+    _Atomic int64_t m4_scratch_bytes;
     _Atomic int64_t quarantined_bytes;
     _Atomic uint64_t quarantined_buf_count;
     _Atomic int64_t peak_bytes;
@@ -649,7 +653,7 @@ static void dfm_gpu_event_dtor(ErlNifEnv *env, void *obj);
  * DfmMetalSlab, DfmDlpackCapsule, DfmDlpackCpuBuf, or synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  25u
+#define DFM_NIF_STATE_ABI  26u
 #define DFM_POOL_WAKE_SLOTS 64
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
 #define DFM_POOL_SPIN_ITERS 10000
@@ -811,8 +815,8 @@ typedef struct {
     DfmRtState *rt;
 } DfmNifPriv;
 
-/* Compile-time ABI v24 layout & constant pins (portable across LP64 targets). */
-_Static_assert(DFM_NIF_STATE_ABI == 25u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
+/* Compile-time ABI v26 layout & constant pins (portable across LP64 targets). */
+_Static_assert(DFM_NIF_STATE_ABI == 26u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
 _Static_assert(DFM_MAX_STREAMS == 8, "DFM_MAX_STREAMS changes DfmGpuDevice/Backing/Kernel ABI");
 _Static_assert(DFM_DEFERRED_INLINE_CAP == 16, "DFM_DEFERRED_INLINE_CAP changes DfmGpuDevice ABI");
 _Static_assert(DFM_POOL_WAKE_SLOTS == 64, "DFM_POOL_WAKE_SLOTS changes DfmCpuPool ABI");
@@ -868,7 +872,7 @@ _Static_assert(sizeof(DfmPinnedGpuEntry) == 16, "DfmPinnedGpuEntry 64-bit ABI si
 _Static_assert(sizeof(DfmMetalSlab) == 56, "DfmMetalSlab 64-bit ABI size mismatch");
 _Static_assert(sizeof(DfmGpuKernel) == 104, "DfmGpuKernel 64-bit ABI size mismatch");
 _Static_assert(sizeof(DfmGpuJitKernel) == 400, "DfmGpuJitKernel 64-bit ABI size mismatch");
-_Static_assert(sizeof(DfmGpuBacking) == 168, "DfmGpuBacking 64-bit ABI size mismatch");
+_Static_assert(sizeof(DfmGpuBacking) == 176, "DfmGpuBacking 64-bit ABI size mismatch");
 _Static_assert(offsetof(DfmGpuBacking, alloc_flags) == 68, "DfmGpuBacking.alloc_flags 64-bit offset mismatch");
 _Static_assert(sizeof(DfmPendingHostOwner) == 32, "DfmPendingHostOwner 64-bit ABI size mismatch");
 #endif

@@ -175,15 +175,27 @@ defmodule DarkFlameMaster.MemoryPolicy do
            %{
              memory_limit: non_neg_integer(),
              cache_limit: non_neg_integer(),
-             orig_limits: {non_neg_integer(), non_neg_integer()}
+             residency_cap_bytes: non_neg_integer(),
+             scratch_cap_bytes: non_neg_integer(),
+             orig_limits: {non_neg_integer(), non_neg_integer()},
+             orig_caps: {non_neg_integer(), non_neg_integer()}
            }}
           | {:error, term()}
   def apply_to_gpu(policy_or_plan, opts \\ [])
 
   def apply_to_gpu(%ExecutionPlan{} = plan, opts) when is_list(opts) do
-    dev_id = Keyword.get(opts, :device_id, plan.policy.device_id)
+    pol = plan.policy
+    dev_id = Keyword.get(opts, :device_id, pol.device_id)
     free? = Keyword.get(opts, :free_pooled_memory, false) == true
-    apply_limits(dev_id, plan.gpu_memory_limit_bytes, plan.gpu_cache_limit_bytes, free?)
+
+    apply_limits(
+      dev_id,
+      plan.gpu_memory_limit_bytes,
+      plan.gpu_cache_limit_bytes,
+      pol.residency_cap_bytes || 0,
+      pol.scratch_cap_bytes || 0,
+      free?
+    )
   end
 
   def apply_to_gpu(%__MODULE__{} = pol, opts) when is_list(opts) do
@@ -195,20 +207,65 @@ defmodule DarkFlameMaster.MemoryPolicy do
       dev_id,
       effective_gpu_limit_bytes(pol, host_cache),
       pol.gpu_cache_limit_bytes,
+      pol.residency_cap_bytes || 0,
+      pol.scratch_cap_bytes || 0,
       free?
     )
   end
 
-  @spec restore_gpu_limits({non_neg_integer(), non_neg_integer()}, keyword()) ::
-          :ok | {:error, term()}
-  def restore_gpu_limits({orig_mem, orig_cache}, opts \\ [])
+  @spec restore_gpu_limits(
+          {non_neg_integer(), non_neg_integer()}
+          | {non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer()}
+          | %{
+              required(:orig_limits) => {non_neg_integer(), non_neg_integer()},
+              optional(:orig_caps) => {non_neg_integer(), non_neg_integer()}
+            },
+          keyword()
+        ) :: :ok | {:error, term()}
+  def restore_gpu_limits(limits, opts \\ [])
+
+  def restore_gpu_limits(%{orig_limits: {orig_mem, orig_cache}} = applied, opts)
+      when is_list(opts) do
+    {orig_res, orig_scr} = Map.get(applied, :orig_caps, {0, 0})
+    restore_gpu_limits({orig_mem, orig_cache, orig_res, orig_scr}, opts)
+  end
+
+  def restore_gpu_limits({orig_mem, orig_cache, orig_res, orig_scr}, opts)
+      when is_integer(orig_mem) and orig_mem >= 0 and is_integer(orig_cache) and orig_cache >= 0 and
+             is_integer(orig_res) and orig_res >= 0 and is_integer(orig_scr) and orig_scr >= 0 and
+             is_list(opts) do
+    dev_id = Keyword.get(opts, :device_id, 0)
+
+    with :ok <- GPU.set_memory_limit(orig_mem, device_id: dev_id),
+         :ok <- GPU.set_cache_limit(orig_cache, device_id: dev_id),
+         :ok <- GPU.set_residency_cap(orig_res, device_id: dev_id),
+         :ok <- GPU.set_scratch_cap(orig_scr, device_id: dev_id) do
+      :ok
+    end
+  end
+
+  def restore_gpu_limits({orig_mem, orig_cache}, opts)
       when is_integer(orig_mem) and orig_mem >= 0 and is_integer(orig_cache) and orig_cache >= 0 and
              is_list(opts) do
     dev_id = Keyword.get(opts, :device_id, 0)
 
     with :ok <- GPU.set_memory_limit(orig_mem, device_id: dev_id),
          :ok <- GPU.set_cache_limit(orig_cache, device_id: dev_id) do
-      :ok
+      res_cap = Keyword.get(opts, :residency_cap_bytes)
+      scr_cap = Keyword.get(opts, :scratch_cap_bytes)
+
+      with :ok <-
+             if(is_integer(res_cap) and res_cap >= 0,
+               do: GPU.set_residency_cap(res_cap, device_id: dev_id),
+               else: :ok
+             ),
+           :ok <-
+             if(is_integer(scr_cap) and scr_cap >= 0,
+               do: GPU.set_scratch_cap(scr_cap, device_id: dev_id),
+               else: :ok
+             ) do
+        :ok
+      end
     end
   end
 
@@ -566,16 +623,21 @@ defmodule DarkFlameMaster.MemoryPolicy do
     end)
   end
 
-  defp apply_limits(dev_id, mem_lim, cache_lim, free?) do
+  defp apply_limits(dev_id, mem_lim, cache_lim, res_cap, scr_cap, free?) do
     with {:ok, info} <- GPU.memory_info(device_id: dev_id),
          :ok <- GPU.set_memory_limit(mem_lim, device_id: dev_id),
          :ok <- GPU.set_cache_limit(cache_lim, device_id: dev_id),
+         :ok <- GPU.set_residency_cap(res_cap, device_id: dev_id),
+         :ok <- GPU.set_scratch_cap(scr_cap, device_id: dev_id),
          :ok <- if(free?, do: GPU.free_pooled_memory(device_id: dev_id), else: :ok) do
       {:ok,
        %{
          memory_limit: mem_lim,
          cache_limit: cache_lim,
-         orig_limits: {info.memory_limit, info.cache_limit}
+         residency_cap_bytes: res_cap,
+         scratch_cap_bytes: scr_cap,
+         orig_limits: {info.memory_limit, info.cache_limit},
+         orig_caps: {Map.get(info, :residency_cap_bytes, 0), Map.get(info, :scratch_cap_bytes, 0)}
        }}
     end
   end

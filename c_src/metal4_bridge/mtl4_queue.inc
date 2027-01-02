@@ -986,7 +986,7 @@ static int32_t dfm_m4_q4_exec_encode(
             (__bridge id<MTL4ComputeCommandEncoder>)st->open_enc;
         __unsafe_unretained id<MTL4ArgumentTable> tbl =
             (__bridge id<MTL4ArgumentTable>)q4->arg_table;
-        int has_persistent_rset = (ctx->residency != NULL);
+        int has_persistent_rset = (q4->attached_ctx_rset && ctx->residency != NULL);
         uint64_t null_gpu = ctx->null_gpu_addr;
         uint64_t scr_gpu = (eff_scratch != NULL && eff_scratch->mtl_buf != NULL)
             ? (uint64_t)[(__bridge id<MTLBuffer>)eff_scratch->mtl_buf gpuAddress]

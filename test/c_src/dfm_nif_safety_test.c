@@ -1922,8 +1922,8 @@ static void test_teardown_and_atexit_drain_safety(void) {
     /* Release final ref (dtor is now an idempotent no-op and frees dm cleanly). */
     enif_release_resource(dm);
 
-    /* Subtest 5D: ABI-24 atexit registration state + on_upgrade ABI gating (reject ABI 11..23, accept ABI 24). */
-    assert(DFM_NIF_STATE_ABI == 25u);
+    /* Subtest 5D: ABI-26 atexit registration state + on_upgrade ABI gating (reject ABI 11..25, accept ABI 26). */
+    assert(DFM_NIF_STATE_ABI == 26u);
     assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
     {
         ErlNifEnv *uenv = enif_alloc_env();
@@ -1992,6 +1992,16 @@ static void test_teardown_and_atexit_drain_safety(void) {
         void *old_ptr23_old = &old_abi23_old;
         int upg23_old = on_upgrade(uenv, &new_priv, &old_ptr23_old, 0);
         assert(upg23_old != 0);
+
+        DfmNifPriv old_abi24_old = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 24u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
+        void *old_ptr24_old = &old_abi24_old;
+        int upg24_old = on_upgrade(uenv, &new_priv, &old_ptr24_old, 0);
+        assert(upg24_old != 0);
+
+        DfmNifPriv old_abi25_old = { .magic = DFM_NIF_PRIV_MAGIC, .abi = 25u, .pinned = 1, .build_flags = DFM_NIF_BUILD_FLAGS, .rt = rt };
+        void *old_ptr25_old = &old_abi25_old;
+        int upg25_old = on_upgrade(uenv, &new_priv, &old_ptr25_old, 0);
+        assert(upg25_old != 0);
 
         DfmNifPriv old_abi_cur = {
             .magic = DFM_NIF_PRIV_MAGIC,
@@ -2992,6 +3002,10 @@ static _Atomic uint64_t g_m4_unwraps = 0;
 static _Atomic uint64_t g_m4_residency_adds = 0;
 static _Atomic uint64_t g_m4_residency_removes = 0;
 static _Atomic uint64_t g_m4_residency_remove_unwraps_seen = 0;
+static _Atomic uint64_t g_m4_res_bytes = 0;
+static _Atomic uint64_t g_m4_res_cap_bytes = 0;
+static _Atomic uint64_t g_m4_res_overflows = 0;
+static _Atomic int g_m4_last_in0_persistent = -1;
 static _Atomic uint64_t g_m4_execs = 0;
 static _Atomic uint64_t g_m4_flushes = 0;
 static _Atomic uint64_t g_m4_waits = 0;
@@ -3153,12 +3167,16 @@ static int mock_m4_ctx_fast_nax_ok(const DfmM4Ctx *ctx) {
     return ctx != NULL ? 1 : 0;
 }
 static void *mock_m4_wrap_host(DfmM4Ctx *ctx, void *ptr, size_t len) {
-    (void)ctx; (void)ptr; (void)len;
+    (void)ctx; (void)ptr;
     if (atomic_load_explicit(&g_m4_force_nowrap, memory_order_acquire) != 0) {
         return NULL;
     }
     atomic_fetch_add_explicit(&g_m4_wraps, 1, memory_order_relaxed);
-    return calloc(1, 16);
+    uint64_t *box = (uint64_t *)calloc(2, sizeof(uint64_t));
+    if (box != NULL) {
+        box[0] = (uint64_t)len;
+    }
+    return box;
 }
 static void mock_m4_unwrap_buf(void *buf) {
     if (buf != NULL && buf != DFM_M4_NOWRAP) {
@@ -3166,27 +3184,47 @@ static void mock_m4_unwrap_buf(void *buf) {
         free(buf);
     }
 }
-static void mock_m4_residency_add(DfmM4Ctx *ctx, void *buf) {
+static int mock_m4_residency_add(DfmM4Ctx *ctx, void *buf) {
     (void)ctx;
     assert(buf != NULL && buf != DFM_M4_NOWRAP);
-    volatile uint8_t probe = *(const volatile uint8_t *)buf;
-    (void)probe;
+    uint64_t blen = *(const uint64_t *)buf;
+    uint64_t cap = atomic_load_explicit(&g_m4_res_cap_bytes, memory_order_acquire);
+    uint64_t cur = atomic_load_explicit(&g_m4_res_bytes, memory_order_acquire);
+    if (cap > 0u && (blen > cap || cur > cap - blen)) {
+        atomic_fetch_add_explicit(&g_m4_res_overflows, 1u, memory_order_release);
+        return 0;
+    }
+    atomic_fetch_add_explicit(&g_m4_res_bytes, blen, memory_order_release);
     atomic_fetch_add_explicit(&g_m4_residency_adds, 1, memory_order_release);
     atomic_fetch_add_explicit(&get_rt()->m4_counters.residency_count, 1, memory_order_relaxed);
+    return 1;
 }
 static void mock_m4_residency_remove(DfmM4Ctx *ctx, void *buf) {
     (void)ctx;
     assert(buf != NULL && buf != DFM_M4_NOWRAP);
     /* Dereference under ASan to prove residency_remove ALWAYS runs BEFORE unwrap_buf/free. */
-    volatile uint8_t probe = *(const volatile uint8_t *)buf;
-    (void)probe;
+    uint64_t blen = *(const uint64_t *)buf;
     atomic_store_explicit(
         &g_m4_residency_remove_unwraps_seen,
         atomic_load_explicit(&g_m4_unwraps, memory_order_acquire),
         memory_order_release
     );
+    uint64_t cur = atomic_load_explicit(&g_m4_res_bytes, memory_order_acquire);
+    atomic_store_explicit(&g_m4_res_bytes, (cur >= blen) ? (cur - blen) : 0u, memory_order_release);
     atomic_fetch_add_explicit(&g_m4_residency_removes, 1, memory_order_release);
     atomic_fetch_sub_explicit(&get_rt()->m4_counters.residency_count, 1, memory_order_relaxed);
+}
+static void mock_m4_residency_set_cap(DfmM4Ctx *ctx, uint64_t cap_bytes) {
+    (void)ctx;
+    atomic_store_explicit(&g_m4_res_cap_bytes, cap_bytes, memory_order_release);
+}
+static void mock_m4_residency_stats(
+    const DfmM4Ctx *ctx, uint64_t *out_bytes, uint64_t *out_cap_bytes, uint64_t *out_overflow_count
+) {
+    (void)ctx;
+    if (out_bytes) *out_bytes = atomic_load_explicit(&g_m4_res_bytes, memory_order_acquire);
+    if (out_cap_bytes) *out_cap_bytes = atomic_load_explicit(&g_m4_res_cap_bytes, memory_order_acquire);
+    if (out_overflow_count) *out_overflow_count = atomic_load_explicit(&g_m4_res_overflows, memory_order_acquire);
 }
 static void *mock_m4_alloc_buf(DfmM4Ctx *ctx, size_t len) {
     (void)ctx; (void)len;
@@ -3261,6 +3299,7 @@ static int32_t mock_m4_stream_exec(
                    in[0].mtl_buf == out[0].mtl_buf &&
                    in[0].base_offset == out[0].base_offset) ? 1 : 0;
     atomic_store_explicit(&g_m4_last_exec_donated, donated, memory_order_release);
+    atomic_store_explicit(&g_m4_last_in0_persistent, (nin > 0) ? (int)in[0].persistent : -1, memory_order_release);
     uint64_t forced_comp = atomic_load_explicit(&g_m4_force_exec_comp_seq, memory_order_acquire);
     if (out_completed_seq) *out_completed_seq = forced_comp;
     int32_t frc = atomic_load_explicit(&g_m4_force_rc, memory_order_acquire);
@@ -3363,6 +3402,10 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
     atomic_store_explicit(&g_m4_residency_adds, 0, memory_order_relaxed);
     atomic_store_explicit(&g_m4_residency_removes, 0, memory_order_relaxed);
     atomic_store_explicit(&g_m4_residency_remove_unwraps_seen, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_m4_res_bytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_m4_res_cap_bytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_m4_res_overflows, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_m4_last_in0_persistent, -1, memory_order_relaxed);
     atomic_store_explicit(&g_m4_execs, 0, memory_order_relaxed);
     atomic_store_explicit(&g_m4_flushes, 0, memory_order_relaxed);
     atomic_store_explicit(&g_m4_waits, 0, memory_order_relaxed);
@@ -3399,6 +3442,8 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
     g_dfm_m4_test_ops.unwrap_buf = mock_m4_unwrap_buf;
     g_dfm_m4_test_ops.residency_add = mock_m4_residency_add;
     g_dfm_m4_test_ops.residency_remove = mock_m4_residency_remove;
+    g_dfm_m4_test_ops.residency_set_cap = mock_m4_residency_set_cap;
+    g_dfm_m4_test_ops.residency_stats = mock_m4_residency_stats;
     g_dfm_m4_test_ops.alloc_buf = mock_m4_alloc_buf;
     g_dfm_m4_test_ops.stream_create = mock_m4_stream_create;
     g_dfm_m4_test_ops.stream_destroy = mock_m4_stream_destroy;
@@ -4448,6 +4493,182 @@ static void test_metal4_bridge_queue_and_lifecycle_safety(void) {
         destroy_mock_device(d_scr);
     }
 
+    /*
+     * 8M: residency_cap_bytes fail-soft overflow keeps excess persistent buffers non-persistent
+     * (persistent=0 -> transient_rset per CB) without error, and retirement never double-removes.
+     */
+    {
+        DfmGpuDevice *d_cap = make_mock_device(/*pinned=*/1, /*max_streams=*/1);
+        d_cap->m4_ctx = dfm_m4_call_ctx_create(d_cap->device_name, &get_rt()->m4_counters, m4_reason, sizeof(m4_reason));
+        assert(d_cap->m4_ctx != NULL);
+        int64_t pg = (d_cap->page_size > 0) ? d_cap->page_size : 4096;
+        atomic_store_explicit(&g_m4_res_bytes, 0, memory_order_release);
+        atomic_store_explicit(&g_m4_res_cap_bytes, 0, memory_order_release);
+        atomic_store_explicit(&g_m4_res_overflows, 0, memory_order_release);
+
+        ErlNifEnv *cenv = enif_alloc_env();
+        ERL_NIF_TERM cdev_t = enif_make_resource(cenv, d_cap);
+        ERL_NIF_TERM cplan_t = make_test_bin_bytes(cenv, (const unsigned char *)&hdr, sizeof(hdr));
+        ERL_NIF_TERM empty = enif_make_list(cenv, 0);
+
+        /* Set residency_cap = 1 page via NIF setter. */
+        ERL_NIF_TERM set_cap_argv[2] = { cdev_t, enif_make_int64(cenv, pg) };
+        assert(enif_is_identical(nif_gpu_set_residency_cap(cenv, 2, set_cap_argv), g_atoms.ok));
+        assert(atomic_load_explicit(&d_cap->residency_cap_bytes, memory_order_acquire) == pg);
+        assert(atomic_load_explicit(&g_m4_res_cap_bytes, memory_order_acquire) == (uint64_t)pg);
+
+        void *p1_mem = NULL, *p2_mem = NULL;
+        assert(posix_memalign(&p1_mem, (size_t)pg, (size_t)pg) == 0 && p1_mem != NULL);
+        assert(posix_memalign(&p2_mem, (size_t)pg, (size_t)pg) == 0 && p2_mem != NULL);
+        memset(p1_mem, 0x11, (size_t)pg);
+        memset(p2_mem, 0x22, (size_t)pg);
+
+        DfmGpuBacking *bk1 = make_backing_ex(d_cap, mock_buf_alloc(0, (size_t)pg), p1_mem, NULL, pg, DFM_BACKING_OWNED, 0, NULL, 0, -1, 0);
+        DfmGpuBacking *bk2 = make_backing_ex(d_cap, mock_buf_alloc(0, (size_t)pg), p2_mem, NULL, pg, DFM_BACKING_OWNED, 0, NULL, 0, -1, 0);
+        bk1->alloc_flags = DFM_ALLOC_PERSISTENT_WEIGHT;
+        bk2->alloc_flags = DFM_ALLOC_PERSISTENT_WEIGHT;
+        atomic_fetch_add_explicit(&d_cap->total_tracked_bytes, 2 * pg, memory_order_release);
+        commit_backing_telemetry(d_cap, pg);
+        commit_backing_telemetry(d_cap, pg);
+
+        dfm_persistent_backing_attach_m4(d_cap, bk1);
+        dfm_persistent_backing_attach_m4(d_cap, bk2);
+        assert(bk1->m4_resident == 1 && bk2->m4_resident == 0);
+        assert(atomic_load_explicit(&g_m4_res_bytes, memory_order_acquire) == (uint64_t)pg);
+        assert(atomic_load_explicit(&g_m4_res_overflows, memory_order_acquire) == 1u);
+
+        DfmGpuBuf *b1 = dfm_alloc_gpu_buf_res();
+        DfmGpuBuf *b2 = dfm_alloc_gpu_buf_res();
+        enif_keep_resource(d_cap);
+        enif_keep_resource(d_cap);
+        b1->dev = d_cap; b1->backing = bk1; b1->nbytes = pg; b1->deallocated = 0;
+        b2->dev = d_cap; b2->backing = bk2; b2->nbytes = pg; b2->deallocated = 0;
+
+        /* Executing with b1 passes persistent=1; executing with overflowed b2 passes persistent=0. */
+        ERL_NIF_TERM in1 = enif_make_list_cell(cenv, enif_make_resource(cenv, b1), empty);
+        ERL_NIF_TERM argv1[10] = {
+            cdev_t, cplan_t, empty, in1, empty, enif_make_int64(cenv, 0),
+            g_atoms.device, empty, enif_make_int(cenv, 0), mock_term(&g_mock_ref_node)
+        };
+        uint64_t s0 = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(cenv, 10, argv1), g_atoms.pending));
+        assert(wait_for_send_count_gt(s0, 2000));
+        assert(atomic_load_explicit(&g_m4_last_in0_persistent, memory_order_acquire) == 1);
+
+        ERL_NIF_TERM in2 = enif_make_list_cell(cenv, enif_make_resource(cenv, b2), empty);
+        ERL_NIF_TERM argv2[10] = {
+            cdev_t, cplan_t, empty, in2, empty, enif_make_int64(cenv, 0),
+            g_atoms.device, empty, enif_make_int(cenv, 0), mock_term(&g_mock_ref_node)
+        };
+        uint64_t s1 = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(cenv, 10, argv2), g_atoms.pending));
+        assert(wait_for_send_count_gt(s1, 2000));
+        assert(atomic_load_explicit(&g_m4_last_in0_persistent, memory_order_acquire) == 0);
+
+        /* Retiring overflowed b2 must NOT invoke residency_remove or drop res_bytes. */
+        uint64_t rem_before_b2 = atomic_load_explicit(&g_m4_residency_removes, memory_order_acquire);
+        ERL_NIF_TERM b2_t = enif_make_resource(cenv, b2);
+        assert(enif_is_identical(nif_gpu_deallocate(cenv, 1, &b2_t), g_atoms.ok));
+        ERL_NIF_TERM sync_argv[4] = { cdev_t, enif_make_int(cenv, 0), enif_make_uint64(cenv, 0), mock_term(&g_mock_ref_node) };
+        uint64_t s2 = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        assert(enif_is_identical(nif_gpu_sync_to_seq_async(cenv, 4, sync_argv), g_atoms.pending));
+        assert(wait_for_send_count_gt(s2, 2000));
+        assert(atomic_load_explicit(&g_m4_residency_removes, memory_order_acquire) == rem_before_b2);
+        assert(atomic_load_explicit(&g_m4_res_bytes, memory_order_acquire) == (uint64_t)pg);
+
+        /* Retiring resident b1 removes it cleanly and drops res_bytes to 0. */
+        ERL_NIF_TERM b1_t = enif_make_resource(cenv, b1);
+        assert(enif_is_identical(nif_gpu_deallocate(cenv, 1, &b1_t), g_atoms.ok));
+        uint64_t s3 = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        assert(enif_is_identical(nif_gpu_sync_to_seq_async(cenv, 4, sync_argv), g_atoms.pending));
+        assert(wait_for_send_count_gt(s3, 2000));
+        assert(atomic_load_explicit(&g_m4_residency_removes, memory_order_acquire) == rem_before_b2 + 1u);
+        assert(atomic_load_explicit(&g_m4_res_bytes, memory_order_acquire) == 0u);
+
+        enif_free_env(cenv);
+        enif_release_resource(b1);
+        enif_release_resource(b2);
+        destroy_mock_device(d_cap);
+        atomic_store_explicit(&g_m4_res_cap_bytes, 0, memory_order_release);
+    }
+
+    /*
+     * 8N: scratch_cap_bytes trims oversized m4_scratch cleanly after sync completion, defers trim
+     * until sync on async launches (zero UAF), and trims idle oversized scratch when lowered.
+     */
+    {
+        DfmGpuDevice *d_sc = make_mock_device(/*pinned=*/1, /*max_streams=*/1);
+        d_sc->m4_ctx = dfm_m4_call_ctx_create(d_sc->device_name, &get_rt()->m4_counters, m4_reason, sizeof(m4_reason));
+        assert(d_sc->m4_ctx != NULL);
+        int64_t pg = (d_sc->page_size > 0) ? d_sc->page_size : 4096;
+
+        ErlNifEnv *scenv = enif_alloc_env();
+        ERL_NIF_TERM scdev_t = enif_make_resource(scenv, d_sc);
+        ERL_NIF_TERM scplan_t = make_test_bin_bytes(scenv, (const unsigned char *)&hdr, sizeof(hdr));
+        ERL_NIF_TERM empty = enif_make_list(scenv, 0);
+
+        /* Set scratch_cap = 2 pages. */
+        ERL_NIF_TERM cap_argv[3] = { scdev_t, enif_make_int64(scenv, 2 * pg), mock_term(&g_mock_ref_node) };
+        assert(enif_is_identical(nif_gpu_set_scratch_cap_async(scenv, 3, cap_argv), g_atoms.ok));
+        assert(atomic_load_explicit(&d_sc->scratch_cap_bytes, memory_order_acquire) == 2 * pg);
+
+        /* 1-page sync exec stays retained (<= cap). */
+        ERL_NIF_TERM sm_argv[10] = {
+            scdev_t, scplan_t, empty, empty, empty, enif_make_int64(scenv, pg),
+            g_atoms.device, empty, enif_make_int(scenv, 0), mock_term(&g_mock_ref_node)
+        };
+        uint64_t s0 = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(scenv, 10, sm_argv), g_atoms.pending));
+        assert(wait_for_send_count_gt(s0, 2000));
+        assert(d_sc->streams[0]->m4_scratch != NULL && d_sc->streams[0]->m4_scratch_bytes == pg);
+        assert(atomic_load_explicit(&d_sc->m4_scratch_bytes, memory_order_acquire) == pg);
+
+        /* 4-page sync exec (> cap) succeeds and trims m4_scratch back to 0 immediately after completion. */
+        ERL_NIF_TERM big_sync_argv[10] = {
+            scdev_t, scplan_t, empty, empty, empty, enif_make_int64(scenv, 4 * pg),
+            g_atoms.device, empty, enif_make_int(scenv, 0), mock_term(&g_mock_ref_node)
+        };
+        uint64_t s1 = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(scenv, 10, big_sync_argv), g_atoms.pending));
+        assert(wait_for_send_count_gt(s1, 2000));
+        assert(d_sc->streams[0]->m4_scratch == NULL && d_sc->streams[0]->m4_scratch_bytes == 0);
+        assert(atomic_load_explicit(&d_sc->m4_scratch_bytes, memory_order_acquire) == 0);
+
+        /* 4-page async exec retains scratch while in-flight, then trims upon DFM_JOB_SYNC. */
+        ERL_NIF_TERM big_async_argv[10] = {
+            scdev_t, scplan_t, empty, empty, empty, enif_make_int64(scenv, 4 * pg),
+            g_atoms.device_async, empty, enif_make_int(scenv, 0), mock_term(&g_mock_ref_node)
+        };
+        uint64_t s2 = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(scenv, 10, big_async_argv), g_atoms.pending));
+        assert(wait_for_send_count_gt(s2, 2000));
+        assert(atomic_load_explicit(&d_sc->m4_scratch_bytes, memory_order_acquire) == 4 * pg);
+
+        ERL_NIF_TERM sync_argv[4] = { scdev_t, enif_make_int(scenv, 0), enif_make_uint64(scenv, 0), mock_term(&g_mock_ref_node) };
+        uint64_t s3 = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        assert(enif_is_identical(nif_gpu_sync_to_seq_async(scenv, 4, sync_argv), g_atoms.pending));
+        assert(wait_for_send_count_gt(s3, 2000));
+        assert(d_sc->streams[0]->m4_scratch == NULL && d_sc->streams[0]->m4_scratch_bytes == 0);
+        assert(atomic_load_explicit(&d_sc->m4_scratch_bytes, memory_order_acquire) == 0);
+
+        /* Uncapped 4-page exec retains scratch; lowering cap to 2 pages trims it immediately via NIF. */
+        ERL_NIF_TERM uncap_argv[3] = { scdev_t, enif_make_int64(scenv, 0), mock_term(&g_mock_ref_node) };
+        assert(enif_is_identical(nif_gpu_set_scratch_cap_async(scenv, 3, uncap_argv), g_atoms.ok));
+        uint64_t s4 = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        assert(enif_is_identical(nif_gpu_exec_metal4_async(scenv, 10, big_sync_argv), g_atoms.pending));
+        assert(wait_for_send_count_gt(s4, 2000));
+        assert(atomic_load_explicit(&d_sc->m4_scratch_bytes, memory_order_acquire) == 4 * pg);
+
+        uint64_t s5 = atomic_load_explicit(&g_mock_send_count, memory_order_acquire);
+        assert(enif_is_identical(nif_gpu_set_scratch_cap_async(scenv, 3, cap_argv), g_atoms.pending));
+        assert(wait_for_send_count_gt(s5, 2000));
+        assert(d_sc->streams[0]->m4_scratch == NULL && d_sc->streams[0]->m4_scratch_bytes == 0);
+        assert(atomic_load_explicit(&d_sc->m4_scratch_bytes, memory_order_acquire) == 0);
+
+        enif_free_env(scenv);
+        destroy_mock_device(d_sc);
+    }
+
     DfmGpuBuf *leftover = take_captured_m4_out_buf();
     if (leftover != NULL) enif_release_resource(leftover);
     g_mock_send_hook = NULL;
@@ -4958,6 +5179,8 @@ static void test_metal4_jit_compile_and_lifecycle_safety(void) {
     g_dfm_m4_test_ops.unwrap_buf = mock_m4_unwrap_buf;
     g_dfm_m4_test_ops.residency_add = mock_m4_residency_add;
     g_dfm_m4_test_ops.residency_remove = mock_m4_residency_remove;
+    g_dfm_m4_test_ops.residency_set_cap = mock_m4_residency_set_cap;
+    g_dfm_m4_test_ops.residency_stats = mock_m4_residency_stats;
     g_dfm_m4_test_ops.alloc_buf = mock_m4_alloc_buf;
     g_dfm_m4_test_ops.stream_create = mock_m4_stream_create;
     g_dfm_m4_test_ops.stream_destroy = mock_m4_stream_destroy;

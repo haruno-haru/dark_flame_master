@@ -83,6 +83,8 @@ typedef struct {
     ERL_NIF_TERM k_pending_retire_bytes;
     ERL_NIF_TERM k_pooled_bytes;
     ERL_NIF_TERM k_scratch_bytes;
+    ERL_NIF_TERM k_m4_scratch_bytes;
+    ERL_NIF_TERM k_scratch_cap_bytes;
     ERL_NIF_TERM k_peak_bytes;
     ERL_NIF_TERM k_memory_limit;
     ERL_NIF_TERM k_cache_limit;
@@ -143,6 +145,9 @@ typedef struct {
     ERL_NIF_TERM k_concurrent_barrier_count;
     ERL_NIF_TERM k_residency_count;
     ERL_NIF_TERM k_residency_renewals;
+    ERL_NIF_TERM k_residency_bytes;
+    ERL_NIF_TERM k_residency_cap_bytes;
+    ERL_NIF_TERM k_residency_overflow_count;
     ERL_NIF_TERM k_gpu_arch;
     ERL_NIF_TERM k_os_build;
     ERL_NIF_TERM k_registry_id;

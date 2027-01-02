@@ -367,24 +367,52 @@ defmodule DarkFlameMaster.MemoryPolicyTest do
         {:ok, orig} ->
           pol =
             resolve_p!(
-              [memory_budget: {:gb, 12}, gpu_cache_limit: {:mib, 32}],
+              [
+                memory_budget: {:gb, 12},
+                gpu_cache_limit: {:mib, 32},
+                residency_cap: {:mib, 64},
+                scratch_cap: {:mib, 8}
+              ],
               HostCaps.detect!()
             )
 
           try do
             assert {:ok, applied} = MemoryPolicy.apply_to_gpu(pol)
 
-            assert {applied.cache_limit, applied.memory_limit} ==
-                     {32 * @mib, MemoryPolicy.effective_gpu_limit_bytes(pol)}
+            assert {applied.cache_limit, applied.memory_limit, applied.residency_cap_bytes,
+                    applied.scratch_cap_bytes} ==
+                     {32 * @mib, MemoryPolicy.effective_gpu_limit_bytes(pol), 64 * @mib, 8 * @mib}
 
             assert {:ok, live} = GPU.memory_info()
-            assert {live.memory_limit, live.cache_limit} == {applied.memory_limit, 32 * @mib}
+
+            assert {live.memory_limit, live.cache_limit, live.residency_cap_bytes,
+                    live.scratch_cap_bytes} ==
+                     {applied.memory_limit, 32 * @mib, 64 * @mib, 8 * @mib}
+
+            if GPU.metal4_bridge_info().context_ready do
+              assert GPU.metal4_bridge_info().residency_cap_bytes == 64 * @mib
+            end
+
+            assert :ok = MemoryPolicy.restore_gpu_limits(applied)
+            assert {:ok, restored} = GPU.memory_info()
+
+            assert {restored.memory_limit, restored.cache_limit, restored.residency_cap_bytes,
+                    restored.scratch_cap_bytes} ==
+                     {orig.memory_limit, orig.cache_limit, orig.residency_cap_bytes,
+                      orig.scratch_cap_bytes}
           after
-            :ok = MemoryPolicy.restore_gpu_limits({orig.memory_limit, orig.cache_limit})
+            :ok =
+              MemoryPolicy.restore_gpu_limits({
+                orig.memory_limit,
+                orig.cache_limit,
+                orig.residency_cap_bytes,
+                orig.scratch_cap_bytes
+              })
           end
 
         {:error, _} ->
-          :ok
+          assert :ok == GPU.set_residency_cap(0)
+          assert :ok == GPU.set_scratch_cap(0)
       end
     end
   end

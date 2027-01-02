@@ -263,6 +263,8 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.k_pending_retire_bytes = enif_make_atom(env, "pending_retire_bytes");
     g_atoms.k_pooled_bytes = enif_make_atom(env, "pooled_bytes");
     g_atoms.k_scratch_bytes = enif_make_atom(env, "scratch_bytes");
+    g_atoms.k_m4_scratch_bytes = enif_make_atom(env, "m4_scratch_bytes");
+    g_atoms.k_scratch_cap_bytes = enif_make_atom(env, "scratch_cap_bytes");
     g_atoms.k_peak_bytes = enif_make_atom(env, "peak_bytes");
     g_atoms.k_memory_limit = enif_make_atom(env, "memory_limit");
     g_atoms.k_cache_limit = enif_make_atom(env, "cache_limit");
@@ -323,6 +325,9 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.k_concurrent_barrier_count = enif_make_atom(env, "concurrent_barrier_count");
     g_atoms.k_residency_count = enif_make_atom(env, "residency_count");
     g_atoms.k_residency_renewals = enif_make_atom(env, "residency_renewals");
+    g_atoms.k_residency_bytes = enif_make_atom(env, "residency_bytes");
+    g_atoms.k_residency_cap_bytes = enif_make_atom(env, "residency_cap_bytes");
+    g_atoms.k_residency_overflow_count = enif_make_atom(env, "residency_overflow_count");
     g_atoms.k_gpu_arch = enif_make_atom(env, "gpu_arch");
     g_atoms.k_os_build = enif_make_atom(env, "os_build");
     g_atoms.k_registry_id = enif_make_atom(env, "registry_id");

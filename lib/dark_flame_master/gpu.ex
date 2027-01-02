@@ -542,6 +542,52 @@ defmodule DarkFlameMaster.GPU do
   end
 
   @doc """
+  Sets the maximum persistent Metal 4 residency-set budget in bytes for the GPU selected by
+  `:device_id`.
+
+  When `cap_bytes > 0` and adding a persistent buffer would exceed the cap, that buffer fails
+  soft and stays non-persistent (tracked per command buffer in the transient residency set).
+  Pass `0` for unlimited (default). Safe no-op returning `:ok` on non-Metal platforms.
+  """
+  @spec set_residency_cap(non_neg_integer(), keyword()) :: :ok | {:error, term()}
+  def set_residency_cap(cap_bytes, opts \\ [])
+      when is_integer(cap_bytes) and cap_bytes >= 0 and cap_bytes <= 0x7FFF_FFFF_FFFF_FFFF and
+             is_list(opts) do
+    _ = device_id_from_opts!(opts)
+
+    case context_for_setter(opts) do
+      {:ok, ctx} ->
+        NIF.gpu_set_residency_cap(ctx, cap_bytes)
+
+      {:error, _} = err ->
+        if :os.type() == {:unix, :darwin}, do: err, else: :ok
+    end
+  end
+
+  @doc """
+  Sets the maximum retained Metal 4 scratch allocation size in bytes for the GPU selected by
+  `:device_id`.
+
+  When `cap_bytes > 0` and a transient large prefill scratch buffer exceeds `cap_bytes`,
+  the oversized allocation is released back to the OS once GPU execution completes.
+  Pass `0` for unlimited (default). Safe no-op returning `:ok` on non-Metal platforms.
+  """
+  @spec set_scratch_cap(non_neg_integer(), keyword()) :: :ok | {:error, term()}
+  def set_scratch_cap(cap_bytes, opts \\ [])
+      when is_integer(cap_bytes) and cap_bytes >= 0 and cap_bytes <= 0x7FFF_FFFF_FFFF_FFFF and
+             is_list(opts) do
+    _ = device_id_from_opts!(opts)
+
+    case context_for_setter(opts) do
+      {:ok, ctx} ->
+        NIF.gpu_set_scratch_cap(ctx, cap_bytes)
+
+      {:error, _} = err ->
+        if :os.type() == {:unix, :darwin}, do: err, else: :ok
+    end
+  end
+
+  @doc """
   Configures double-buffered pinned host staging thresholds for GPUs without host-pointer
   wrapping (CUDA, including CUDA UMA, and ROCm) host-to-device and device-to-host transfers.
   Skipped automatically on host-wrapped Metal GPUs.

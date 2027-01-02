@@ -4,6 +4,8 @@
 
 /* ---------------- GPU Memory Governance & Stream Helpers ---------------- */
 
+static void maybe_trim_m4_scratch_stream(DfmGpuStream *s);
+
 static inline int64_t dfm_monotonic_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -204,6 +206,7 @@ static int32_t dfm_stream_wait_active_q(DfmGpuStream *s) {
         s->inflight_q = DFM_Q_IDLE;
         uint64_t sub = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
         dfm_stream_set_completed_and_retired(s, sub);
+        maybe_trim_m4_scratch_stream(s);
         return 0;
     } else if (s->inflight_q == DFM_Q_MOJO) {
         int32_t rc = s->dev->ctx_sync(s->ctx_addr);
@@ -240,6 +243,7 @@ static int32_t gpu_sync_stream(DfmGpuStream *s) {
         s->inflight_q = DFM_Q_IDLE;
         uint64_t sub = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
         dfm_stream_set_completed_and_retired(s, sub);
+        maybe_trim_m4_scratch_stream(s);
         return 0;
     }
     int32_t rc = s->dev->ctx_sync(s->ctx_addr);
@@ -286,6 +290,7 @@ static int32_t gpu_sync_stream_to_seq(DfmGpuStream *s, uint64_t target_seq) {
         uint64_t sub = atomic_load_explicit(&s->submitted_seq, memory_order_relaxed);
         if (sub > m4_comp) m4_comp = sub;
         dfm_stream_set_completed_and_retired(s, m4_comp);
+        maybe_trim_m4_scratch_stream(s);
     }
     comp = atomic_load_explicit(&s->completed_seq, memory_order_relaxed);
     if (comp < target_seq) {

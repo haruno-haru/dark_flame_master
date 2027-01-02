@@ -32,7 +32,26 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
     snprintf(ctx_gpu_arch, sizeof(ctx_gpu_arch), "%s", rt_state->m4_gpu_arch);
     snprintf(ctx_os_build, sizeof(ctx_os_build), "%s", rt_state->m4_os_build);
     snprintf(ctx_reason, sizeof(ctx_reason), "%s", rt_state->m4_ctx_reason);
+    uint64_t res_bytes = 0u, res_cap = 0u, res_overflow = 0u;
+    int have_res_cap = 0;
+    for (size_t i = 0; i < rt_state->gpu_ctx_count; i++) {
+        DfmGpuDevice *dev = rt_state->gpu_ctxs[i].dev;
+        if (dev != NULL && dev->m4_ctx != NULL) {
+            uint64_t b = 0u, c = 0u, ov = 0u;
+            dfm_m4_call_residency_stats(dev->m4_ctx, &b, &c, &ov);
+            res_bytes += b;
+            res_overflow += ov;
+            if (!have_res_cap) {
+                res_cap = c;
+                have_res_cap = 1;
+            }
+        }
+    }
     pthread_mutex_unlock(&rt_state->lock);
+
+    info.residency_bytes = res_bytes;
+    info.residency_cap_bytes = res_cap;
+    info.residency_overflow_count = res_overflow;
 
     if (ctx_state == 1) {
         info.context_ready = 1;
@@ -111,6 +130,9 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         g_atoms.k_concurrent_barrier_count,
         g_atoms.k_residency_count,
         g_atoms.k_residency_renewals,
+        g_atoms.k_residency_bytes,
+        g_atoms.k_residency_cap_bytes,
+        g_atoms.k_residency_overflow_count,
         g_atoms.k_device_name,
         g_atoms.k_gpu_arch,
         g_atoms.k_os_build,
@@ -156,6 +178,9 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         enif_make_uint64(env, info.concurrent_barrier_count),
         enif_make_uint64(env, info.residency_count),
         enif_make_uint64(env, info.residency_renewals),
+        enif_make_uint64(env, info.residency_bytes),
+        enif_make_uint64(env, info.residency_cap_bytes),
+        enif_make_uint64(env, info.residency_overflow_count),
         make_cstr_binary(env, info.device_name),
         make_cstr_binary(env, info.gpu_arch),
         make_cstr_binary(env, info.os_build),
@@ -168,6 +193,51 @@ static ERL_NIF_TERM nif_gpu_metal4_bridge_info(ErlNifEnv *env, int argc, const E
         return make_error_binary(env, "failed to construct Metal 4 bridge info map");
     }
     return map;
+}
+
+static ERL_NIF_TERM nif_gpu_set_residency_cap(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 2) return enif_make_badarg(env);
+    DfmGpuDevice *d = NULL;
+    ErlNifSInt64 cap_bytes = 0;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_CTX_TYPE, (void **)&d) || !d ||
+        !enif_get_int64(env, argv[1], &cap_bytes) || cap_bytes < 0) {
+        return enif_make_badarg(env);
+    }
+    atomic_store_explicit(&d->residency_cap_bytes, (int64_t)cap_bytes, memory_order_release);
+    if (d->m4_ctx != NULL) {
+        dfm_m4_call_residency_set_cap(d->m4_ctx, (uint64_t)cap_bytes);
+    }
+    return g_atoms.ok;
+}
+
+static ERL_NIF_TERM nif_gpu_set_scratch_cap_async(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    if (argc != 3) return enif_make_badarg(env);
+    DfmGpuDevice *d = NULL;
+    ErlNifSInt64 cap_bytes = 0;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_CTX_TYPE, (void **)&d) || !d ||
+        !enif_get_int64(env, argv[1], &cap_bytes) || cap_bytes < 0 ||
+        !enif_is_ref(env, argv[2])) {
+        return enif_make_badarg(env);
+    }
+    atomic_store_explicit(&d->scratch_cap_bytes, (int64_t)cap_bytes, memory_order_release);
+    if (cap_bytes > 0 && d->streams[0] != NULL &&
+        atomic_load_explicit(&d->m4_scratch_bytes, memory_order_acquire) > (int64_t)cap_bytes) {
+        DfmGpuJob *job = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+        ErlNifEnv *jenv = job ? enif_alloc_env() : NULL;
+        if (!job || !jenv) {
+            if (jenv) enif_free_env(jenv);
+            free(job);
+            return make_error_binary(env, "out of memory");
+        }
+        enif_keep_resource(d);
+        job->kind = DFM_JOB_TRIM_POOL;
+        job->dev = d;
+        job->env = jenv;
+        enif_self(env, &job->caller);
+        job->ref = enif_make_copy(jenv, argv[2]);
+        return dfm_gpu_submit_job(env, d->streams[0], job);
+    }
+    return g_atoms.ok;
 }
 
 static ERL_NIF_TERM nif_gpu_reset_metal4_stream_async(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {

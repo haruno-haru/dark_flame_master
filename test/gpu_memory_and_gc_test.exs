@@ -56,6 +56,11 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
       Nx.dot(a, b)
     end
 
+    defn two_gemm(a, w1, w2) do
+      h = Nx.dot(a, w1)
+      Nx.dot(h, w2)
+    end
+
     defn neg_reduce(x) do
       {Nx.reduce_max(x, axes: [1]), Nx.reduce_min(x, axes: [1])}
     end
@@ -68,6 +73,8 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
       on_exit(fn ->
         :ok = GPU.set_memory_limit(orig.memory_limit)
         :ok = GPU.set_cache_limit(orig.cache_limit)
+        :ok = GPU.set_residency_cap(Map.get(orig, :residency_cap_bytes, 0))
+        :ok = GPU.set_scratch_cap(Map.get(orig, :scratch_cap_bytes, 0))
         :erlang.garbage_collect(self())
         :ok = GPU.free_pooled_memory()
       end)
@@ -412,6 +419,152 @@ defmodule DarkFlameMaster.GPUMemoryAndGCTest do
 
       assert length(results) == 12
       assert Enum.all?(results, &(&1 >= 22.0))
+    end
+  end
+
+  describe "Metal 4 residency_cap_bytes and post-prefill scratch_cap_bytes trim" do
+    @describetag :gpu
+    test "residency_cap_bytes fails soft to transient residency with bit-exact Metal 4 parity" do
+      {:ok, info0} = GPU.memory_info()
+      b0 = GPU.metal4_bridge_info()
+
+      if b0.enabled and info0.host_wrap do
+        # Cap residency so only one 64 KiB persistent buffer fits above current resident bytes.
+        buf_bytes = 64 * 1024
+        cap = b0.residency_bytes + buf_bytes
+        assert :ok = GPU.set_residency_cap(cap)
+
+        b_cap = GPU.metal4_bridge_info()
+        assert b_cap.residency_cap_bytes == cap
+        ov_before = b_cap.residency_overflow_count
+
+        a_host = Nx.iota({128, 128}, type: :f32) |> Nx.multiply(0.01)
+        b_host = Nx.iota({128, 128}, type: :f32) |> Nx.multiply(0.02) |> Nx.add(0.5)
+        a_bin = Nx.to_binary(a_host)
+        b_bin = Nx.to_binary(b_host)
+        assert byte_size(a_bin) == buf_bytes
+
+        {:ok, ref1} = GPU.from_binary(a_bin, alloc_mode: :persistent_weight)
+        {:ok, ref2} = GPU.from_binary(b_bin, alloc_mode: :persistent_weight)
+
+        t1 = %Nx.Tensor{
+          type: {:f, 32},
+          shape: {128, 128},
+          names: [nil, nil],
+          data: struct!(Backend, ref: ref1, device: :gpu, device_id: 0)
+        }
+
+        t2 = %Nx.Tensor{
+          type: {:f, 32},
+          shape: {128, 128},
+          names: [nil, nil],
+          data: struct!(Backend, ref: ref2, device: :gpu, device_id: 0)
+        }
+
+        b_after_load = GPU.metal4_bridge_info()
+        assert b_after_load.residency_bytes <= cap
+        assert b_after_load.residency_overflow_count > ov_before
+
+        # Execute on Metal 4 using both the resident tensor and the overflowed transient tensor.
+        fb0 = b_after_load.fallback_count
+        exec0 = b_after_load.exec_count
+
+        out =
+          Nx.Defn.jit_apply(&BenchOps.linear_f64/2, [t1, t2],
+            compiler: DarkFlameMaster,
+            device: :gpu
+          )
+
+        ref_out = Nx.dot(a_host, b_host)
+        assert Nx.all_close(out, ref_out, atol: 1.0e-2, rtol: 1.0e-3) |> Nx.to_number() == 1
+        b_after_exec = GPU.metal4_bridge_info()
+        assert b_after_exec.exec_count > exec0
+        assert b_after_exec.fallback_count == fb0
+
+        assert :ok == Nx.backend_deallocate(out)
+        assert :ok == Nx.backend_deallocate(t2)
+        assert :ok == Nx.backend_deallocate(t1)
+        :ok = GPU.sync()
+        assert GPU.metal4_bridge_info().residency_bytes <= b0.residency_bytes
+      end
+    end
+
+    test "scratch_cap_bytes trims oversized Metal 4 scratch back to OS after completion" do
+      {:ok, info0} = GPU.memory_info()
+      b0 = GPU.metal4_bridge_info()
+
+      if b0.enabled and info0.host_wrap do
+        :ok = GPU.free_pooled_memory()
+        :ok = GPU.set_scratch_cap(0)
+
+        # two_gemm on bf16 allocates a 1024x1024 bf16 (2 MiB) intermediate in Metal 4 scratch.
+        compiled =
+          Nx.Defn.compile(
+            &BenchOps.two_gemm/3,
+            [
+              Nx.template({1024, 512}, :bf16),
+              Nx.template({512, 1024}, :bf16),
+              Nx.template({1024, 512}, :bf16)
+            ],
+            compiler: DarkFlameMaster,
+            device: :gpu
+          )
+
+        compiled_small =
+          Nx.Defn.compile(
+            &BenchOps.two_gemm/3,
+            [
+              Nx.template({64, 64}, :bf16),
+              Nx.template({64, 64}, :bf16),
+              Nx.template({64, 64}, :bf16)
+            ],
+            compiler: DarkFlameMaster,
+            device: :gpu
+          )
+
+        a =
+          Nx.broadcast(Nx.tensor(0.25, type: :bf16), {1024, 512}) |> Nx.backend_copy(@gpu_backend)
+
+        w1 =
+          Nx.broadcast(Nx.tensor(0.01, type: :bf16), {512, 1024}) |> Nx.backend_copy(@gpu_backend)
+
+        w2 =
+          Nx.broadcast(Nx.tensor(0.01, type: :bf16), {1024, 512}) |> Nx.backend_copy(@gpu_backend)
+
+        out_uncapped = compiled.(a, w1, w2)
+        {:ok, info_uncapped} = GPU.memory_info()
+        assert info_uncapped.m4_scratch_bytes >= 2 * 1024 * 1024
+
+        # Lowering scratch_cap below the retained scratch trims it immediately.
+        small_cap = 256 * 1024
+        assert :ok = GPU.set_scratch_cap(small_cap)
+        {:ok, info_lowered} = GPU.memory_info()
+        assert info_lowered.scratch_cap_bytes == small_cap
+        assert info_lowered.m4_scratch_bytes <= small_cap
+
+        # Running the large-scratch plan again succeeds bit-exact and trims back under small_cap.
+        out_capped = compiled.(a, w1, w2)
+        assert Nx.to_binary(out_capped) == Nx.to_binary(out_uncapped)
+        {:ok, info_after} = GPU.memory_info()
+        assert info_after.m4_scratch_bytes <= small_cap
+
+        # A small-scratch op stays retained (<= small_cap) without needless churn.
+        as = Nx.broadcast(Nx.tensor(0.25, type: :bf16), {64, 64}) |> Nx.backend_copy(@gpu_backend)
+        ws = Nx.broadcast(Nx.tensor(0.05, type: :bf16), {64, 64}) |> Nx.backend_copy(@gpu_backend)
+        out_small = compiled_small.(as, ws, ws)
+        {:ok, info_small} = GPU.memory_info()
+        assert info_small.m4_scratch_bytes > 0
+        assert info_small.m4_scratch_bytes <= small_cap
+
+        assert :ok == Nx.backend_deallocate(out_uncapped)
+        assert :ok == Nx.backend_deallocate(out_capped)
+        assert :ok == Nx.backend_deallocate(out_small)
+        assert :ok == Nx.backend_deallocate(a)
+        assert :ok == Nx.backend_deallocate(w1)
+        assert :ok == Nx.backend_deallocate(w2)
+        assert :ok == Nx.backend_deallocate(as)
+        assert :ok == Nx.backend_deallocate(ws)
+      end
     end
   end
 

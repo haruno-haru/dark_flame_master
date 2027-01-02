@@ -301,8 +301,9 @@ static int32_t drain_retired_stream_ex(DfmGpuStream *s, int force_sync, DfmDlpac
                     void *m4b = b->m4_buf;
                     b->m4_buf = NULL;
                     if ((b->alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u) {
-                        if (m4b != NULL && m4b != DFM_M4_NOWRAP && d->m4_ctx != NULL) {
+                        if (b->m4_resident != 0 && m4b != NULL && m4b != DFM_M4_NOWRAP && d->m4_ctx != NULL) {
                             dfm_m4_call_residency_remove(d->m4_ctx, m4b);
+                            b->m4_resident = 0;
                         }
                         destroy_raw_buf_unlocked_m4(d, b->buf_addr, b->host_mem, b->slab, ab, m4b);
                         atomic_fetch_sub_explicit(&d->total_tracked_bytes, ab, memory_order_release);
@@ -1031,9 +1032,11 @@ static int ensure_m4_scratch_stream(
             return -1;
         }
     }
-    if (cur > 0) {
+    int64_t scratch_cap = atomic_load_explicit(&d->scratch_cap_bytes, memory_order_relaxed);
+    if (cur > 0 && (scratch_cap <= 0 || min_ab <= scratch_cap)) {
         int64_t doubled = quantize_alloc_bytes(d, add_sat_i64(cur, cur));
-        if (doubled > target_ab && doubled < INT64_MAX) {
+        if (doubled > target_ab && doubled < INT64_MAX &&
+            (scratch_cap <= 0 || doubled <= scratch_cap)) {
             int64_t cur_tracked = tracked_total_bytes(d);
             int64_t proj_doubled = add_sat_i64(cur_tracked - cur,
                                                add_sat_i64(reserved_extra, doubled));
@@ -1069,6 +1072,7 @@ static int ensure_m4_scratch_stream(
             s->m4_scratch = mbuf;
             s->m4_scratch_bytes = target_ab;
             atomic_store_explicit(&s->scratch_bytes_atomic, add_sat_i64(s->scratch_bytes, s->m4_scratch_bytes), memory_order_relaxed);
+            atomic_fetch_add_explicit(&d->m4_scratch_bytes, target_ab, memory_order_relaxed);
             atomic_fetch_add_explicit(&d->scratch_bytes, target_ab, memory_order_relaxed);
             atomic_fetch_sub_explicit(&d->inflight_upload_bytes, target_ab, memory_order_relaxed);
             return 0;
@@ -1172,6 +1176,7 @@ static void init_backing_ex(
     bk->host_cap = (origin == DFM_BACKING_OWNED && slab == NULL && host_mem != NULL && d != NULL)
         ? align_up_i64(alloc_bytes, d->page_size)
         : 0;
+    bk->m4_resident = 0;
 }
 
 static DfmGpuBacking *make_backing_ex(
@@ -1265,8 +1270,9 @@ static void dfm_persistent_backing_attach_m4(DfmGpuDevice *d, DfmGpuBacking *bk)
     void *wrapped = dfm_m4_call_wrap_host(d->m4_ctx, bk->host_mem, (size_t)cap_i);
     if (wrapped != NULL) {
         bk->m4_buf = wrapped;
-        dfm_m4_call_residency_add(d->m4_ctx, wrapped);
+        bk->m4_resident = dfm_m4_call_residency_add(d->m4_ctx, wrapped);
     } else {
         bk->m4_buf = DFM_M4_NOWRAP;
+        bk->m4_resident = 0;
     }
 }

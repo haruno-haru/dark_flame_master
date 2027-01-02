@@ -657,6 +657,9 @@ typedef struct {
     uint64_t concurrent_barrier_count;
     uint64_t residency_count;
     uint64_t residency_renewals;
+    uint64_t residency_bytes;
+    uint64_t residency_cap_bytes;
+    uint64_t residency_overflow_count;
     char gpu_arch[64];
     char os_build[32];
     uint64_t registry_id;
@@ -761,9 +764,21 @@ void dfm_m4_jit_release(void *pso);
 void *dfm_m4_wrap_host(DfmM4Ctx *ctx, void *ptr, size_t length);
 void dfm_m4_unwrap_buf(void *mtl_buf);
 
-/* Persistent-weight residency set membership (macOS 15+ MTLResidencySet; no-op if unavailable). */
-void dfm_m4_residency_add(DfmM4Ctx *ctx, void *mtl_buf);
+/*
+ * Persistent-weight residency set membership (macOS 15+ MTLResidencySet; no-op if unavailable).
+ * dfm_m4_residency_add returns 1 if the buffer is resident in the persistent set, or 0 if
+ * skipped (unavailable or adding it would exceed residency_cap_bytes; caller leaves persistent=0
+ * so the buffer is tracked per-CB in transient_rset).
+ */
+int dfm_m4_residency_add(DfmM4Ctx *ctx, void *mtl_buf);
 void dfm_m4_residency_remove(DfmM4Ctx *ctx, void *mtl_buf);
+void dfm_m4_residency_set_cap(DfmM4Ctx *ctx, uint64_t cap_bytes);
+void dfm_m4_residency_stats(
+    const DfmM4Ctx *ctx,
+    uint64_t *out_bytes,
+    uint64_t *out_cap_bytes,
+    uint64_t *out_overflow_count
+);
 
 /* Bridge-owned shared buffer allocation for per-stream scratch. */
 void *dfm_m4_alloc_buf(DfmM4Ctx *ctx, size_t length);
