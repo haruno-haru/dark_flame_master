@@ -10,305 +10,260 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
 
   ## Liveness & Scratch Interval Analysis
 
-  def op_defs({:rms_norm, s}), do: [s.out_id]
-  def op_defs({:qmm, s}), do: [s.out_id]
-  def op_defs({:qmm_mxfp4, s}), do: [s.out_id]
-  def op_defs({:qmm_fused, s}), do: [s.out_id]
-  def op_defs({:qmm_swiglu_aux, s}), do: [s.out_id, s.aux_out_id]
-  def op_defs({:qmm_shortk8_gmix, s}), do: [s.out_id]
-  def op_defs({:gated_group_mean, s}), do: [s.out_id]
-  def op_defs({:bcast_gated_add, s}), do: [s.out_id]
-  def op_defs({:bcast_gated_add_rms_norm, s}), do: [s.h_out_id, s.norm_out_id]
-  def op_defs({:quant_dequant, s}), do: [s.out_id]
-  def op_defs({:quant_dequant_mxfp4, s}), do: [s.out_id]
-  def op_defs({:gemm, s}), do: [s.out_id]
-  def op_defs({:gemm_mixed, s}), do: [s.out_id]
-  def op_defs({:gemm_v2, s}), do: [s.out_id]
-  def op_defs({:top_k_norm, s}), do: [s.val_id, s.idx_id]
-  def op_defs({:weighted_combine, s}), do: [s.out_id]
-  def op_defs({:gather_qmm, s}), do: [s.out_id]
-  def op_defs({:gather_qmm_glu, s}), do: [s.out_id]
-  def op_defs({:gather_qmm_combine, s}), do: [s.out_id]
-  def op_defs({:gather_qmm_combine_shared, s}), do: [s.out_id]
-  def op_defs({:moe_route_plan, _s}), do: []
+  # Table-driven op metadata keeps Elixir's set-theoretic type checker from
+  # materializing and intersecting 50-branch unions of distinct open-map shapes.
+  @op_def_specs %{
+    rms_norm: {[:out_id], false},
+    qmm: {[:out_id], false},
+    qmm_mxfp4: {[:out_id], false},
+    qmm_fused: {[:out_id], false},
+    qmm_swiglu_aux: {[:out_id, :aux_out_id], false},
+    qmm_shortk8_gmix: {[:out_id], false},
+    gated_group_mean: {[:out_id], false},
+    bcast_gated_add: {[:out_id], false},
+    bcast_gated_add_rms_norm: {[:h_out_id, :norm_out_id], false},
+    quant_dequant: {[:out_id], false},
+    quant_dequant_mxfp4: {[:out_id], false},
+    gemm: {[:out_id], false},
+    gemm_mixed: {[:out_id], false},
+    gemm_v2: {[:out_id], false},
+    top_k_norm: {[:val_id, :idx_id], false},
+    weighted_combine: {[:out_id], false},
+    gather_qmm: {[:out_id], false},
+    gather_qmm_glu: {[:out_id], false},
+    gather_qmm_combine: {[:out_id], false},
+    gather_qmm_combine_shared: {[:out_id], false},
+    moe_route_plan: {[], false},
+    qkv_post: {[:q_out, :k_out, :v_out, :k_slice_out, :v_slice_out], true},
+    qkv_post_ex: {[:q_out_id, :gate_out_id, :k_cache_out_id, :v_cache_out_id], true},
+    flash_attention: {[:out_id], false},
+    flash_gqa: {[:out_id], false},
+    key_compress_append: {[:raw_cache_out_id, :block_cache_out_id], false},
+    block_sparse_select: {[:out_id], false},
+    kv_compact_path: {[:k_cache_out_id, :v_cache_out_id], true},
+    split_swiglu: {[:out_id], false},
+    gather_1d: {[:out_id], false},
+    slice_nd: {[:out_id], false},
+    put_slice_nd: {[:out_id], false},
+    arg_reduce: {[:out_id], false},
+    iota_s64: {[:out_id], false},
+    iota_le_mask: {[:out_id], false},
+    cast: {[:out_id], false},
+    elem_binary: {[:out_id], false},
+    elem_unary: {[:out_id], false},
+    causal_depthwise_conv1d: {[:y_id, :state_out_id], true},
+    rms_norm_ex: {[:out_id], false},
+    gated_delta_step: {[:y_id, :state_out_id], false},
+    gated_delta_step_norm: {[:out_id, :state_out_id], false},
+    gated_delta_verify_tree: {[:y_id, :delta_tape_id, :k_tape_id, :g_tape_id], false},
+    gated_delta_commit_path: {[:state_out_id], false},
+    quant_gather_w4: {[:out_id], false}
+  }
 
-  def op_defs({:qkv_post, s}) do
-    [s.q_out, s.k_out, s.v_out, s.k_slice_out, s.v_slice_out] |> Enum.reject(&is_nil/1)
-  end
+  @op_use_specs %{
+    rms_norm: {[:in_id, :gamma_id], [], true},
+    qmm: {[:x_id, :w_id, :s_id, :b_id, :res_id], [], true},
+    qmm_mxfp4: {[:x_id, :w_id, :s_id, :res_id], [], true},
+    qmm_fused: {[:x_id, :gamma_id, :w_id, :s_id, :b_id], [], true},
+    qmm_swiglu_aux:
+      {[:x_id, :w_main_id, :s_main_id, :b_main_id, :w_aux_id, :s_aux_id, :b_aux_id], [], true},
+    qmm_shortk8_gmix: {[:x_id, :w_id, :s_id, :b_id, :aux_id], [], true},
+    gated_group_mean: {[:w_id, :x_id], [], false},
+    bcast_gated_add: {[:base_id, :src_id, :scale_id], [], false},
+    bcast_gated_add_rms_norm: {[:base_id, :src_id, :scale_id, :gamma_id], [], true},
+    quant_dequant: {[:w_id, :s_id, :b_id], [], true},
+    quant_dequant_mxfp4: {[:w_id, :s_id], [], false},
+    gemm: {[:a_id, :b_id, :res_id], [], true},
+    gemm_mixed: {[:a_id, :b_id, :res_id], [], true},
+    gemm_v2: {[:a_id, :b_id, :res_id], [], true},
+    top_k_norm: {[:in_id], [], false},
+    weighted_combine: {[:x_id, :w_id, :res_id], [:res_gate_id], true},
+    gather_qmm: {[:x_id, :w_id, :s_id, :b_id, :rhs_idx_id, :lhs_idx_id], [], true},
+    gather_qmm_glu:
+      {[:x_id, :gate_w_id, :gate_s_id, :gate_b_id, :up_w_id, :up_s_id, :up_b_id, :rhs_idx_id], [],
+       true},
+    gather_qmm_combine:
+      {[:mid_id, :w_id, :s_id, :b_id, :rhs_idx_id, :w_route_id, :res_id], [:res_gate_id], true},
+    gather_qmm_combine_shared:
+      {[
+         :mid_id,
+         :w_id,
+         :s_id,
+         :b_id,
+         :rhs_idx_id,
+         :w_route_id,
+         :sh_x_id,
+         :sh_w_id,
+         :sh_s_id,
+         :sh_b_id
+       ], [:res_gate_id, :hc_base_id, :hc_scale_id], true},
+    moe_route_plan: {[:rhs_idx_id], [], false},
+    qkv_post_ex:
+      {[
+         :q_in_id,
+         :k_in_id,
+         :v_in_id,
+         :k_cache_in_id,
+         :v_cache_in_id,
+         :q_gam_id,
+         :k_gam_id,
+         :pos_id
+       ], [], true},
+    flash_attention: {[:q_id, :k_id, :v_id, :mask_id], [], true},
+    flash_gqa:
+      {[:q_id, :k_id, :v_id, :pos_id, :sel_id, :mask_id, :tree_mask_id, :gate_id], [], true},
+    key_compress_append:
+      {[:raw_k_id, :k_gam_id, :pos_id, :raw_cache_in_id, :block_cache_in_id], [], true},
+    block_sparse_select: {[:q_id, :q_gam_id, :block_cache_id, :pos_id], [], true},
+    kv_compact_path: {[:k_cache_in_id, :v_cache_in_id, :path_id, :pos_id, :len_id], [], true},
+    split_swiglu: {[:src_id], [], false},
+    gather_1d: {[:table_id, :indices_id], [], false},
+    slice_nd: {[:src_id], [], false},
+    put_slice_nd: {[:target_id, :slice_id, :dyn_id], [], true},
+    arg_reduce: {[:in_id], [], false},
+    iota_s64: {[], [], false},
+    iota_le_mask: {[:pos_id], [], false},
+    cast: {[:in_id], [], false},
+    elem_binary: {[:a_id, :b_id], [], true},
+    elem_unary: {[:in_id], [], false},
+    causal_depthwise_conv1d: {[:x_id, :w_id, :bias_id, :mask_id, :state_in_id], [], true},
+    rms_norm_ex: {[:in_id, :gamma_id, :gate_id, :res_id], [], true},
+    gated_delta_step:
+      {[
+         :q_id,
+         :k_id,
+         :v_id,
+         :g_or_a_id,
+         :beta_or_b_id,
+         :a_log_id,
+         :dt_bias_id,
+         :mask_id,
+         :state_in_id
+       ], [], true},
+    gated_delta_step_norm:
+      {[
+         :q_id,
+         :k_id,
+         :v_id,
+         :g_or_a_id,
+         :beta_or_b_id,
+         :a_log_id,
+         :dt_bias_id,
+         :gamma_id,
+         :gate_id,
+         :state_in_id
+       ], [], true},
+    gated_delta_verify_tree:
+      {[
+         :q_id,
+         :k_id,
+         :v_id,
+         :g_or_a_id,
+         :beta_or_b_id,
+         :a_log_id,
+         :dt_bias_id,
+         :parents_id,
+         :state_in_id
+       ], [], true},
+    gated_delta_commit_path:
+      {[:k_tape_id, :delta_tape_id, :g_tape_id, :path_id, :state_in_id], [], false}
+  }
 
-  def op_defs({:qkv_post_ex, s}) do
-    [s.q_out_id, s.gate_out_id, s.k_cache_out_id, s.v_cache_out_id] |> Enum.reject(&is_nil/1)
-  end
-
-  def op_defs({:flash_attention, s}), do: [s.out_id]
-  def op_defs({:flash_gqa, s}), do: [s.out_id]
-  def op_defs({:key_compress_append, s}), do: [s.raw_cache_out_id, s.block_cache_out_id]
-  def op_defs({:block_sparse_select, s}), do: [s.out_id]
-
-  def op_defs({:kv_compact_path, s}),
-    do: Enum.reject([s.k_cache_out_id, s.v_cache_out_id], &is_nil/1)
-
-  def op_defs({:split_swiglu, s}), do: [s.out_id]
-  def op_defs({:gather_1d, s}), do: [s.out_id]
-  def op_defs({:slice_nd, s}), do: [s.out_id]
-  def op_defs({:put_slice_nd, s}), do: [s.out_id]
-  def op_defs({:arg_reduce, s}), do: [s.out_id]
   def op_defs({:copy_node, _src, dst, _b}), do: [dst]
-  def op_defs({:iota_s64, s}), do: [s.out_id]
-  def op_defs({:iota_le_mask, s}), do: [s.out_id]
-  def op_defs({:cast, s}), do: [s.out_id]
-  def op_defs({:elem_binary, s}), do: [s.out_id]
-  def op_defs({:elem_unary, s}), do: [s.out_id]
-  def op_defs({:inplace_elem_binary_group, s}), do: Enum.map(s.entries, & &1.out_id)
-
-  def op_defs({:causal_depthwise_conv1d, s}),
-    do: Enum.reject([s.y_id, s.state_out_id], &is_nil/1)
-
-  def op_defs({:rms_norm_ex, s}), do: [s.out_id]
-  def op_defs({:gated_delta_step, s}), do: [s.y_id, s.state_out_id]
-  def op_defs({:gated_delta_step_norm, s}), do: [s.out_id, s.state_out_id]
-
-  def op_defs({:gated_delta_verify_tree, s}),
-    do: [s.y_id, s.delta_tape_id, s.k_tape_id, s.g_tape_id]
-
-  def op_defs({:gated_delta_commit_path, s}), do: [s.state_out_id]
-  def op_defs({:quant_gather_w4, s}), do: [s.out_id]
-  def op_defs({:jit, s}), do: s.out_ids
   def op_defs({:copy_to_out, _src, _slot, _b}), do: []
   def op_defs({:copy_out_to_out, _s1, _s2, _b}), do: []
 
-  def op_uses({:rms_norm, s}), do: Enum.reject([s.in_id, s.gamma_id], &is_nil/1)
-  def op_uses({:qmm, s}), do: Enum.reject([s.x_id, s.w_id, s.s_id, s.b_id, s.res_id], &is_nil/1)
-  def op_uses({:qmm_mxfp4, s}), do: Enum.reject([s.x_id, s.w_id, s.s_id, s.res_id], &is_nil/1)
-
-  def op_uses({:qmm_fused, s}),
-    do: Enum.reject([s.x_id, s.gamma_id, s.w_id, s.s_id, s.b_id], &is_nil/1)
-
-  def op_uses({:qmm_swiglu_aux, s}) do
-    Enum.reject(
-      [s.x_id, s.w_main_id, s.s_main_id, s.b_main_id, s.w_aux_id, s.s_aux_id, s.b_aux_id],
-      &is_nil/1
-    )
+  def op_defs({:inplace_elem_binary_group, s}) when is_map(s) do
+    Enum.map(Map.fetch!(s, :entries), &Map.fetch!(&1, :out_id))
   end
 
-  def op_uses({:qmm_shortk8_gmix, s}),
-    do: Enum.reject([s.x_id, s.w_id, s.s_id, s.b_id, s.aux_id], &is_nil/1)
+  def op_defs({:jit, s}) when is_map(s), do: Map.fetch!(s, :out_ids)
 
-  def op_uses({:gated_group_mean, s}), do: [s.w_id, s.x_id]
-  def op_uses({:bcast_gated_add, s}), do: [s.base_id, s.src_id, s.scale_id]
-
-  def op_uses({:bcast_gated_add_rms_norm, s}),
-    do: Enum.reject([s.base_id, s.src_id, s.scale_id, s.gamma_id], &is_nil/1)
-
-  def op_uses({:quant_dequant, s}), do: Enum.reject([s.w_id, s.s_id, s.b_id], &is_nil/1)
-  def op_uses({:quant_dequant_mxfp4, s}), do: [s.w_id, s.s_id]
-  def op_uses({:gemm, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
-  def op_uses({:gemm_mixed, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
-  def op_uses({:gemm_v2, s}), do: Enum.reject([s.a_id, s.b_id, s.res_id], &is_nil/1)
-  def op_uses({:top_k_norm, s}), do: [s.in_id]
-
-  def op_uses({:weighted_combine, s}),
-    do: Enum.reject([s.x_id, s.w_id, s.res_id, Map.get(s, :res_gate_id)], &is_nil/1)
-
-  def op_uses({:gather_qmm, s}),
-    do: Enum.reject([s.x_id, s.w_id, s.s_id, s.b_id, s.rhs_idx_id, s.lhs_idx_id], &is_nil/1)
-
-  def op_uses({:gather_qmm_glu, s}) do
-    Enum.reject(
-      [
-        s.x_id,
-        s.gate_w_id,
-        s.gate_s_id,
-        s.gate_b_id,
-        s.up_w_id,
-        s.up_s_id,
-        s.up_b_id,
-        s.rhs_idx_id
-      ],
-      &is_nil/1
-    )
+  def op_defs({tag, s}) when is_atom(tag) and is_map(s) do
+    {req_keys, reject_nil?} = Map.fetch!(@op_def_specs, tag)
+    collect_map_ids(s, req_keys, [], reject_nil?)
   end
 
-  def op_uses({:gather_qmm_combine, s}) do
-    Enum.reject(
-      [
-        s.mid_id,
-        s.w_id,
-        s.s_id,
-        s.b_id,
-        s.rhs_idx_id,
-        s.w_route_id,
-        s.res_id,
-        Map.get(s, :res_gate_id)
-      ],
-      &is_nil/1
-    )
-  end
+  def op_uses({:copy_node, src, _dst, _b}), do: [src]
+  def op_uses({:copy_to_out, src, _slot, _b}), do: [src]
+  def op_uses({:copy_out_to_out, _s1, _s2, _b}), do: []
 
-  def op_uses({:gather_qmm_combine_shared, s}) do
-    Enum.reject(
-      [
-        s.mid_id,
-        s.w_id,
-        s.s_id,
-        s.b_id,
-        s.rhs_idx_id,
-        s.w_route_id,
-        s.sh_x_id,
-        s.sh_w_id,
-        s.sh_s_id,
-        s.sh_b_id,
-        Map.get(s, :res_gate_id),
-        Map.get(s, :hc_base_id),
-        Map.get(s, :hc_scale_id)
-      ],
-      &is_nil/1
-    )
-  end
-
-  def op_uses({:moe_route_plan, s}), do: [s.rhs_idx_id]
-
-  def op_uses({:qkv_post, s}) do
-    dyn_id = if s.scatter.dyn, do: s.scatter.dyn.id, else: nil
+  def op_uses({:qkv_post, s}) when is_map(s) do
+    scatter = Map.fetch!(s, :scatter)
+    dyn = Map.fetch!(scatter, :dyn)
+    dyn_id = if dyn, do: Map.fetch!(dyn, :id), else: nil
 
     [
-      s.q_input,
-      s.k_input,
-      s.v_input,
-      s.cos,
-      s.sin,
-      s.k_target,
-      s.v_target,
-      s.q_norm_gamma,
-      s.k_norm_gamma,
+      Map.fetch!(s, :q_input),
+      Map.fetch!(s, :k_input),
+      Map.fetch!(s, :v_input),
+      Map.fetch!(s, :cos),
+      Map.fetch!(s, :sin),
+      Map.fetch!(s, :k_target),
+      Map.fetch!(s, :v_target),
+      Map.fetch!(s, :q_norm_gamma),
+      Map.fetch!(s, :k_norm_gamma),
       dyn_id
     ]
     |> Enum.reject(&is_nil/1)
   end
 
-  def op_uses({:qkv_post_ex, s}) do
-    [
-      s.q_in_id,
-      s.k_in_id,
-      s.v_in_id,
-      s.k_cache_in_id,
-      s.v_cache_in_id,
-      s.q_gam_id,
-      s.k_gam_id,
-      s.pos_id
-    ]
-    |> Enum.reject(&is_nil/1)
+  def op_uses({:inplace_elem_binary_group, s}) when is_map(s) do
+    Enum.flat_map(Map.fetch!(s, :entries), fn e ->
+      [Map.fetch!(e, :state_in_id), Map.fetch!(e, :rhs_id)]
+    end)
   end
 
-  def op_uses({:flash_attention, s}),
-    do: Enum.reject([s.q_id, s.k_id, s.v_id, s.mask_id], &is_nil/1)
-
-  def op_uses({:flash_gqa, s}),
-    do:
-      Enum.reject(
-        [s.q_id, s.k_id, s.v_id, s.pos_id, s.sel_id, s.mask_id, s.tree_mask_id, s.gate_id],
-        &is_nil/1
-      )
-
-  def op_uses({:key_compress_append, s}) do
-    [s.raw_k_id, s.k_gam_id, s.pos_id, s.raw_cache_in_id, s.block_cache_in_id]
-    |> Enum.reject(&is_nil/1)
+  def op_uses({:quant_gather_w4, s}) when is_map(s) do
+    [Map.fetch!(s, :ids_id) | Map.fetch!(s, :data_ids)]
   end
 
-  def op_uses({:block_sparse_select, s}) do
-    [s.q_id, s.q_gam_id, s.block_cache_id, s.pos_id]
-    |> Enum.reject(&is_nil/1)
+  def op_uses({:jit, s}) when is_map(s), do: Map.fetch!(s, :in_ids)
+
+  def op_uses({tag, s}) when is_atom(tag) and is_map(s) do
+    {req_keys, opt_keys, reject_nil?} = Map.fetch!(@op_use_specs, tag)
+    collect_map_ids(s, req_keys, opt_keys, reject_nil?)
   end
 
-  def op_uses({:kv_compact_path, s}) do
-    [s.k_cache_in_id, s.v_cache_in_id, s.path_id, s.pos_id, s.len_id]
-    |> Enum.reject(&is_nil/1)
+  defp collect_map_ids(s, req_keys, opt_keys, reject_nil?) do
+    ids =
+      Enum.map(req_keys, &Map.fetch!(s, &1)) ++
+        Enum.map(opt_keys, &Map.get(s, &1))
+
+    if reject_nil?, do: Enum.reject(ids, &is_nil/1), else: ids
   end
 
-  def op_uses({:split_swiglu, s}), do: [s.src_id]
-  def op_uses({:gather_1d, s}), do: [s.table_id, s.indices_id]
-  def op_uses({:slice_nd, s}), do: [s.src_id]
+  defp op_ephemeral_def({:flash_attention, s}) when is_map(s),
+    do: {:ok, {:fd_tmp, Map.fetch!(s, :id)}}
 
-  def op_uses({:put_slice_nd, s}),
-    do: Enum.reject([s.target_id, s.slice_id, s.dyn_id], &is_nil/1)
+  defp op_ephemeral_def({:flash_gqa, s}) when is_map(s),
+    do: {:ok, {:fd_gqa_tmp, Map.fetch!(s, :out_id)}}
 
-  def op_uses({:arg_reduce, s}), do: [s.in_id]
-  def op_uses({:copy_node, src, _dst, _b}), do: [src]
-  def op_uses({:iota_s64, _s}), do: []
-  def op_uses({:iota_le_mask, s}), do: [s.pos_id]
-  def op_uses({:cast, s}), do: [s.in_id]
-  def op_uses({:elem_binary, s}), do: Enum.reject([s.a_id, s.b_id], &is_nil/1)
-  def op_uses({:elem_unary, s}), do: [s.in_id]
+  defp op_ephemeral_def({:block_sparse_select, s}) when is_map(s),
+    do: {:ok, {:block_score_tmp, Map.fetch!(s, :out_id)}}
 
-  def op_uses({:inplace_elem_binary_group, s}),
-    do: Enum.flat_map(s.entries, fn e -> [e.state_in_id, e.rhs_id] end)
+  defp op_ephemeral_def({:arg_reduce, s}) when is_map(s),
+    do: {:ok, {:arg_tmp, Map.fetch!(s, :id)}}
 
-  def op_uses({:causal_depthwise_conv1d, s}),
-    do: Enum.reject([s.x_id, s.w_id, s.bias_id, s.mask_id, s.state_in_id], &is_nil/1)
+  defp op_ephemeral_def({:moe_route_plan, s}) when is_map(s),
+    do: {:ok, {:moe_route_tmp, Map.fetch!(s, :id)}}
 
-  def op_uses({:rms_norm_ex, s}),
-    do: Enum.reject([s.in_id, s.gamma_id, s.gate_id, s.res_id], &is_nil/1)
+  defp op_ephemeral_def({:qmm, s}) when is_map(s),
+    do: {:ok, {:qmm_splitk_tmp, Map.fetch!(s, :out_id)}}
 
-  def op_uses({:gated_delta_step, s}),
-    do:
-      Enum.reject(
-        [
-          s.q_id,
-          s.k_id,
-          s.v_id,
-          s.g_or_a_id,
-          s.beta_or_b_id,
-          s.a_log_id,
-          s.dt_bias_id,
-          s.mask_id,
-          s.state_in_id
-        ],
-        &is_nil/1
-      )
+  defp op_ephemeral_def({:top_k_norm, s}) when is_map(s),
+    do: {:ok, {:topk_radix_tmp, Map.fetch!(s, :val_id)}}
 
-  def op_uses({:gated_delta_step_norm, s}),
-    do:
-      Enum.reject(
-        [
-          s.q_id,
-          s.k_id,
-          s.v_id,
-          s.g_or_a_id,
-          s.beta_or_b_id,
-          s.a_log_id,
-          s.dt_bias_id,
-          s.gamma_id,
-          s.gate_id,
-          s.state_in_id
-        ],
-        &is_nil/1
-      )
+  defp op_ephemeral_def(_op), do: :none
 
-  def op_uses({:gated_delta_verify_tree, s}),
-    do:
-      Enum.reject(
-        [
-          s.q_id,
-          s.k_id,
-          s.v_id,
-          s.g_or_a_id,
-          s.beta_or_b_id,
-          s.a_log_id,
-          s.dt_bias_id,
-          s.parents_id,
-          s.state_in_id
-        ],
-        &is_nil/1
-      )
+  defp op_ephemeral_use({tag, s}) when tag in [:gather_qmm, :gather_qmm_glu] and is_map(s) do
+    case Map.get(s, :route_id) do
+      nil -> :none
+      rid -> {:ok, {:moe_route_tmp, rid}}
+    end
+  end
 
-  def op_uses({:gated_delta_commit_path, s}),
-    do: [s.k_tape_id, s.delta_tape_id, s.g_tape_id, s.path_id, s.state_in_id]
-
-  def op_uses({:quant_gather_w4, s}), do: [s.ids_id | s.data_ids]
-
-  def op_uses({:jit, s}), do: s.in_ids
-  def op_uses({:copy_to_out, src, _slot, _b}), do: [src]
-  def op_uses({:copy_out_to_out, _s1, _s2, _b}), do: []
+  defp op_ephemeral_use(_op), do: :none
 
   def compute_scratch_intervals(ops, input_slots, output_primary, aliases) do
     indexed = Enum.with_index(ops)
@@ -334,27 +289,15 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
 
         # Also reserve ephemeral split/routing scratch for flash_attention, flash_gqa, parallel arg_reduce, moe_route_plan, split-K qmm, and radix top_k
         d_acc =
-          case op do
-            {:flash_attention, s} -> Map.put(d_acc, {:fd_tmp, s.id}, idx)
-            {:flash_gqa, s} -> Map.put(d_acc, {:fd_gqa_tmp, s.out_id}, idx)
-            {:block_sparse_select, s} -> Map.put(d_acc, {:block_score_tmp, s.out_id}, idx)
-            {:arg_reduce, s} -> Map.put(d_acc, {:arg_tmp, s.id}, idx)
-            {:moe_route_plan, s} -> Map.put(d_acc, {:moe_route_tmp, s.id}, idx)
-            {:qmm, s} -> Map.put(d_acc, {:qmm_splitk_tmp, s.out_id}, idx)
-            {:top_k_norm, s} -> Map.put(d_acc, {:topk_radix_tmp, s.val_id}, idx)
-            _ -> d_acc
+          case op_ephemeral_def(op) do
+            {:ok, key} -> Map.put(d_acc, key, idx)
+            :none -> d_acc
           end
 
         u_acc =
-          case op do
-            {:gather_qmm, %{route_id: rid}} when rid != nil ->
-              Map.update(u_acc, {:moe_route_tmp, rid}, idx, &max(&1, idx))
-
-            {:gather_qmm_glu, %{route_id: rid}} when rid != nil ->
-              Map.update(u_acc, {:moe_route_tmp, rid}, idx, &max(&1, idx))
-
-            _ ->
-              u_acc
+          case op_ephemeral_use(op) do
+            {:ok, key} -> Map.update(u_acc, key, idx, &max(&1, idx))
+            :none -> u_acc
           end
 
         {d_acc, u_acc}
