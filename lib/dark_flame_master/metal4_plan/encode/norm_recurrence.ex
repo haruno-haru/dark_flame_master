@@ -277,12 +277,15 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
           null_arg()
         ]
 
+        x_tok_stride = Map.get(s, :x_tok_stride, 0)
+        x_off = Map.get(s, :x_off, 0)
+
         params =
           <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32, u32!(c)::unsigned-little-32,
             0::unsigned-little-32, 0::unsigned-little-32, 32::unsigned-little-32,
-            0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
-            u32!(s.state_rows)::unsigned-little-32, u32!(max_accept)::unsigned-little-32,
-            0::unsigned-little-32>>
+            u32!(x_tok_stride)::unsigned-little-32, u32!(x_off)::unsigned-little-32,
+            0::unsigned-little-32, u32!(s.state_rows)::unsigned-little-32,
+            u32!(max_accept)::unsigned-little-32, 0::unsigned-little-32>>
 
         conv_cmd =
           pack_cmd(
@@ -336,12 +339,15 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
           resolve_buf(s.y_id, arg_write(), ctx)
         ]
 
+        x_tok_stride = Map.get(s, :x_tok_stride, 0)
+        x_off = Map.get(s, :x_off, 0)
+
         params =
           <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32, u32!(c)::unsigned-little-32,
             u32!(s.ksz)::unsigned-little-32, u32!(s.dil)::unsigned-little-32,
-            u32!(flags)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
-            0::unsigned-little-32, u32!(s.state_rows)::unsigned-little-32, 0::unsigned-little-32,
-            0::unsigned-little-32>>
+            u32!(flags)::unsigned-little-32, u32!(x_tok_stride)::unsigned-little-32,
+            u32!(x_off)::unsigned-little-32, 0::unsigned-little-32,
+            u32!(s.state_rows)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
 
         gy =
           if has_mask? or tree_verify? do
@@ -418,13 +424,16 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
         resolve_buf(s.out_id, arg_rw(), ctx)
       ]
 
+      gate_row_stride = if has_gate?, do: Map.get(s, :gate_row_stride, 0), else: 0
+      gate_off = if has_gate?, do: Map.get(s, :gate_off, 0), else: 0
+
       params =
         <<u32!(rows)::unsigned-little-32, u32!(cols)::unsigned-little-32,
           u32!(gsz)::unsigned-little-32, u32!(gamma_groups)::unsigned-little-32,
           u32!(flags)::unsigned-little-32, u32!(s.gate_act)::unsigned-little-32,
           f32_bits(s.eps)::unsigned-little-32, f32_bits(gsz * 1.0)::unsigned-little-32,
-          f32_bits(s.gamma_shift)::unsigned-little-32, 0::unsigned-little-32,
-          0::unsigned-little-32, 0::unsigned-little-32>>
+          f32_bits(s.gamma_shift)::unsigned-little-32, u32!(gate_row_stride)::unsigned-little-32,
+          u32!(gate_off)::unsigned-little-32, 0::unsigned-little-32>>
 
       tg_x = if gsz <= 128, do: 32, else: 256
 
@@ -519,7 +528,16 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
           u32!(hv)::unsigned-little-32, u32!(dk)::unsigned-little-32,
           u32!(dv)::unsigned-little-32, u32!(flags)::unsigned-little-32,
           qk_rms_eps_u32::unsigned-little-32, q_scale_u32::unsigned-little-32,
-          k_scale_u32::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
+          k_scale_u32::unsigned-little-32, u32!(Map.get(s, :q_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :q_off, 0))::unsigned-little-32,
+          u32!(Map.get(s, :k_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :k_off, 0))::unsigned-little-32,
+          u32!(Map.get(s, :v_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :v_off, 0))::unsigned-little-32,
+          u32!(Map.get(s, :g_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :g_off, 0))::unsigned-little-32,
+          u32!(Map.get(s, :beta_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :beta_off, 0))::unsigned-little-32>>
 
       bhv = u32!(b * hv)
 
@@ -622,6 +640,9 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
         resolve_buf(s.out_id, arg_write(), ctx)
       ]
 
+      gate_tok_stride = if has_gate?, do: Map.get(s, :gate_tok_stride, 0), else: 0
+      gate_off = if has_gate?, do: Map.get(s, :gate_off, 0), else: 0
+
       params =
         <<u32!(b)::unsigned-little-32, u32!(hk)::unsigned-little-32, u32!(hv)::unsigned-little-32,
           u32!(dk)::unsigned-little-32, u32!(dv)::unsigned-little-32,
@@ -631,6 +652,17 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
           u32!(s.gate_act)::unsigned-little-32, f32_bits(s.norm_eps)::unsigned-little-32,
           f32_bits(dv * 1.0)::unsigned-little-32,
           if(has_gamma?, do: f32_bits(s.gamma_shift), else: 0)::unsigned-little-32,
+          u32!(Map.get(s, :q_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :q_off, 0))::unsigned-little-32,
+          u32!(Map.get(s, :k_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :k_off, 0))::unsigned-little-32,
+          u32!(Map.get(s, :v_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :v_off, 0))::unsigned-little-32,
+          u32!(Map.get(s, :g_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :g_off, 0))::unsigned-little-32,
+          u32!(Map.get(s, :beta_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :beta_off, 0))::unsigned-little-32,
+          u32!(gate_tok_stride)::unsigned-little-32, u32!(gate_off)::unsigned-little-32,
           0::unsigned-little-32>>
 
       bhv = u32!(b * hv)
@@ -718,7 +750,16 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
           u32!(hv)::unsigned-little-32, u32!(dk)::unsigned-little-32,
           u32!(dv)::unsigned-little-32, u32!(flags)::unsigned-little-32,
           qk_rms_eps_u32::unsigned-little-32, q_scale_u32::unsigned-little-32,
-          k_scale_u32::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
+          k_scale_u32::unsigned-little-32, u32!(Map.get(s, :q_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :q_off, 0))::unsigned-little-32,
+          u32!(Map.get(s, :k_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :k_off, 0))::unsigned-little-32,
+          u32!(Map.get(s, :v_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :v_off, 0))::unsigned-little-32,
+          u32!(Map.get(s, :g_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :g_off, 0))::unsigned-little-32,
+          u32!(Map.get(s, :beta_tok_stride, 0))::unsigned-little-32,
+          u32!(Map.get(s, :beta_off, 0))::unsigned-little-32>>
 
       bhv = u32!(b * hv)
       dv_tile = if dk == 128 and m <= 16, do: 32, else: 4

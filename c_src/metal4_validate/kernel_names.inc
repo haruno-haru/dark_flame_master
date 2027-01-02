@@ -536,11 +536,12 @@ typedef struct {
 } M4Conv1dDwParams;
 
 typedef struct {
-    uint32_t rows, cols, group_size, gamma_groups, flags, gate_act, eps_bits, denom_bits, gamma_shift_bits, pad0, pad1, pad2;
+    uint32_t rows, cols, group_size, gamma_groups, flags, gate_act, eps_bits, denom_bits, gamma_shift_bits, gate_row_stride, gate_off, pad2;
 } M4RmsNormExParams;
 
 typedef struct {
-    uint32_t b, t, hk, hv, dk, dv, flags, qk_rms_eps_bits, q_scale_bits, k_scale_bits, pad0, pad1;
+    uint32_t b, t, hk, hv, dk, dv, flags, qk_rms_eps_bits, q_scale_bits, k_scale_bits;
+    uint32_t q_tok_stride, q_off, k_tok_stride, k_off, v_tok_stride, v_off, g_tok_stride, g_off, beta_tok_stride, beta_off;
 } M4GatedDeltaParams;
 
 typedef struct {
@@ -647,7 +648,9 @@ typedef struct {
 
 typedef struct {
     uint32_t b, hk, hv, dk, dv, gd_flags, qk_rms_eps_bits, q_scale_bits, k_scale_bits;
-    uint32_t gamma_groups, norm_flags, gate_act, norm_eps_bits, norm_denom_bits, gamma_shift_bits, pad0;
+    uint32_t gamma_groups, norm_flags, gate_act, norm_eps_bits, norm_denom_bits, gamma_shift_bits;
+    uint32_t q_tok_stride, q_off, k_tok_stride, k_off, v_tok_stride, v_off, g_tok_stride, g_off, beta_tok_stride, beta_off;
+    uint32_t gate_tok_stride, gate_off, pad0;
 } M4GatedDeltaNormParams;
 
 typedef struct {
@@ -659,7 +662,8 @@ typedef struct {
 } M4KvCompactPathParams;
 
 typedef struct {
-    uint32_t b, m, hk, hv, dk, dv, flags, qk_rms_eps_bits, q_scale_bits, k_scale_bits, pad0, pad1;
+    uint32_t b, m, hk, hv, dk, dv, flags, qk_rms_eps_bits, q_scale_bits, k_scale_bits;
+    uint32_t q_tok_stride, q_off, k_tok_stride, k_off, v_tok_stride, v_off, g_tok_stride, g_off, beta_tok_stride, beta_off;
 } M4GatedDeltaVerifyTreeParams;
 
 typedef struct {
@@ -701,7 +705,7 @@ _Static_assert(sizeof(M4ArgReduceParams) == 32, "M4ArgReduceParams size mismatch
 _Static_assert(sizeof(M4QmmFusedParams) == 48, "M4QmmFusedParams size mismatch");
 _Static_assert(sizeof(M4Conv1dDwParams) == 48, "M4Conv1dDwParams size mismatch");
 _Static_assert(sizeof(M4RmsNormExParams) == 48, "M4RmsNormExParams size mismatch");
-_Static_assert(sizeof(M4GatedDeltaParams) == 48, "M4GatedDeltaParams size mismatch");
+_Static_assert(sizeof(M4GatedDeltaParams) == 80, "M4GatedDeltaParams size mismatch");
 _Static_assert(sizeof(M4QuantGatherW4Params) == 96, "M4QuantGatherW4Params size mismatch");
 _Static_assert(sizeof(M4TopKParams) == 32, "M4TopKParams size mismatch");
 _Static_assert(sizeof(M4GemmMixedParams) == 32, "M4GemmMixedParams size mismatch");
@@ -724,10 +728,10 @@ _Static_assert(sizeof(M4GatedGroupMeanParams) == 32, "M4GatedGroupMeanParams siz
 _Static_assert(sizeof(M4BcastGatedAddParams) == 48, "M4BcastGatedAddParams size mismatch");
 _Static_assert(sizeof(M4SplitkReduceParams) == 32, "M4SplitkReduceParams size mismatch");
 _Static_assert(sizeof(M4BcastGatedAddRmsNormParams) == 64, "M4BcastGatedAddRmsNormParams size mismatch");
-_Static_assert(sizeof(M4GatedDeltaNormParams) == 64, "M4GatedDeltaNormParams size mismatch");
+_Static_assert(sizeof(M4GatedDeltaNormParams) == 112, "M4GatedDeltaNormParams size mismatch");
 _Static_assert(sizeof(M4QmmSwigluAuxParams) == 32, "M4QmmSwigluAuxParams size mismatch");
 _Static_assert(sizeof(M4KvCompactPathParams) == 32, "M4KvCompactPathParams size mismatch");
-_Static_assert(sizeof(M4GatedDeltaVerifyTreeParams) == 48, "M4GatedDeltaVerifyTreeParams size mismatch");
+_Static_assert(sizeof(M4GatedDeltaVerifyTreeParams) == 80, "M4GatedDeltaVerifyTreeParams size mismatch");
 _Static_assert(sizeof(M4GatedDeltaCommitPathParams) == 32, "M4GatedDeltaCommitPathParams size mismatch");
 _Static_assert(sizeof(M4TopKRadixParams) == 48, "M4TopKRadixParams size mismatch");
 _Static_assert(sizeof(M4PrefaultPagesParams) == 16, "M4PrefaultPagesParams size mismatch");

@@ -589,9 +589,332 @@ defmodule DarkFlameMaster.Metal4Plan.Peephole do
     end
   end
 
+  ## Zero-Copy Last-Dim Slice Folding into Conv1d / GatedDelta / Gated RMSNorm
+
+  def fold_last_dim_slices(ops, input_slots, output_primary, aliases, donated_by_out) do
+    has_slice? = Enum.any?(ops, &match?({:slice_nd, _}, &1))
+
+    has_consumer? =
+      Enum.any?(ops, fn
+        {:causal_depthwise_conv1d, _} -> true
+        {:gated_delta_step, _} -> true
+        {:gated_delta_verify_tree, _} -> true
+        {:rms_norm_ex, %{gate_act: ga}} when ga != 0 -> true
+        _ -> false
+      end)
+
+    if not (has_slice? and has_consumer?) do
+      ops
+    else
+      fctx = build_fuse_ctx(ops, input_slots, output_primary, aliases, donated_by_out)
+      indexed = Enum.with_index(ops)
+
+      slices =
+        Enum.reduce(indexed, %{}, fn
+          {{:slice_nd, sl}, idx}, acc ->
+            case parse_last_dim_slice(sl, idx, fctx) do
+              {:ok, info} -> Map.put(acc, sl.out_id, info)
+              :nomatch -> acc
+            end
+
+          _, acc ->
+            acc
+        end)
+
+      if map_size(slices) == 0 do
+        ops
+      else
+        # Tentatively fold each consumer slot referencing a candidate slice,
+        # recording how many uses of each slice root were folded.
+        {tentative_rev, folded_counts} =
+          Enum.reduce(indexed, {[], %{}}, fn {op, c_idx}, {acc, fcnt} ->
+            {new_op, newly_folded} =
+              try_fold_consumer_slices(op, c_idx, ops, slices, fctx)
+
+            fcnt =
+              Enum.reduce(newly_folded, fcnt, fn sl_out_id, m ->
+                Map.update(m, sl_out_id, 1, &(&1 + 1))
+              end)
+
+            {[new_op | acc], fcnt}
+          end)
+
+        # Only commit folds for slices where ALL uses were folded so every committed
+        # rewrite strictly eliminates a slice_nd dispatch and its scratch buffer.
+        eliminated =
+          Enum.reduce(folded_counts, MapSet.new(), fn {sl_out_id, cnt}, acc ->
+            if cnt == Map.get(fctx.root_uses, sl_out_id, 0) do
+              MapSet.put(acc, sl_out_id)
+            else
+              acc
+            end
+          end)
+
+        if MapSet.size(eliminated) == 0 do
+          ops
+        else
+          # If every folded slice was fully eliminated, use the tentative rewrite directly;
+          # otherwise re-run restricted strictly to the eliminated slice set.
+          final_ops =
+            if MapSet.size(eliminated) == map_size(folded_counts) do
+              Enum.reverse(tentative_rev)
+            else
+              elim_slices = Map.take(slices, MapSet.to_list(eliminated))
+
+              Enum.map(indexed, fn {op, c_idx} ->
+                {new_op, _} = try_fold_consumer_slices(op, c_idx, ops, elim_slices, fctx)
+                new_op
+              end)
+            end
+
+          Enum.reject(final_ops, fn
+            {:slice_nd, %{out_id: oid}} -> MapSet.member?(eliminated, oid)
+            _ -> false
+          end)
+        end
+      end
+    end
+  end
+
+  defp parse_last_dim_slice(sl, idx, fctx) do
+    rank = tuple_size(sl.in_shape)
+
+    with true <- rank >= 2 and tuple_size(sl.out_shape) == rank,
+         true <- not Map.has_key?(fctx.input_slots, sl.out_id),
+         true <- not Map.has_key?(fctx.output_primary, sl.out_id),
+         true <- not MapSet.member?(fctx.output_roots, sl.out_id),
+         true <- not Map.has_key?(fctx.aliases, sl.out_id),
+         true <- Map.get(fctx.root_uses, sl.out_id, 0) >= 1,
+         src_stride <- elem(sl.in_shape, rank - 1),
+         out_width <- elem(sl.out_shape, rank - 1),
+         off <- List.last(sl.starts),
+         true <- SymDim.static_int?(src_stride) and src_stride > 0,
+         true <- SymDim.static_int?(out_width) and out_width > 0,
+         true <- SymDim.static_int?(off) and off >= 0 and off + out_width <= src_stride,
+         true <-
+           Enum.all?(0..(rank - 2)//1, fn ax ->
+             elem(sl.out_shape, ax) == elem(sl.in_shape, ax) and
+               SymDim.static_eq?(Enum.at(sl.starts, ax), 0)
+           end) do
+      outer =
+        0..(rank - 2)//1
+        |> Enum.map(&elem(sl.in_shape, &1))
+        |> Enum.reduce(1, &SymDim.mul(&2, &1))
+
+      {:ok,
+       %{
+         idx: idx,
+         src_id: sl.src_id,
+         out_id: sl.out_id,
+         elem_bytes: sl.elem_bytes,
+         outer: outer,
+         src_stride: src_stride,
+         out_width: out_width,
+         off: off
+       }}
+    else
+      _ -> :nomatch
+    end
+  end
+
+  defp match_slice_slot(
+         nid,
+         expected_outer,
+         expected_width,
+         expected_eb,
+         c_idx,
+         out_ids,
+         ops,
+         slices,
+         fctx
+       ) do
+    if is_nil(nid) do
+      :nomatch
+    else
+      {root, alias_off} = Lower.resolve_alias_chain(nid, fctx.aliases)
+
+      with true <- SymDim.static_eq?(alias_off, 0),
+           %{idx: sl_idx} = sl <- Map.get(slices, root),
+           true <- sl_idx < c_idx,
+           true <- sl.elem_bytes == expected_eb,
+           true <- SymDim.sub(sl.outer, expected_outer) == 0,
+           true <- SymDim.static_eq?(expected_width, sl.out_width),
+           true <- no_intervening_writes?(ops, sl_idx, c_idx, [sl.src_id], fctx),
+           true <-
+             Enum.all?(out_ids, fn oid ->
+               is_nil(oid) or not donation_conflicts?(oid, [sl.src_id], fctx)
+             end) do
+        {:ok, sl}
+      else
+        _ -> :nomatch
+      end
+    end
+  end
+
+  defp try_fold_consumer_slices({:causal_depthwise_conv1d, s} = op, c_idx, ops, slices, fctx) do
+    if Map.get(s, :x_tok_stride, 0) != 0 do
+      {op, []}
+    else
+      expected_outer = SymDim.mul(s.b, s.t)
+      eb = elem_bytes(s.type)
+
+      case match_slice_slot(
+             s.x_id,
+             expected_outer,
+             s.c,
+             eb,
+             c_idx,
+             [s.y_id, s.state_out_id],
+             ops,
+             slices,
+             fctx
+           ) do
+        {:ok, sl} ->
+          new_s =
+            s
+            |> Map.put(:x_id, sl.src_id)
+            |> Map.put(:x_tok_stride, sl.src_stride)
+            |> Map.put(:x_off, sl.off)
+
+          {{:causal_depthwise_conv1d, new_s}, [sl.out_id]}
+
+        :nomatch ->
+          {op, []}
+      end
+    end
+  end
+
+  defp try_fold_consumer_slices({:gated_delta_step, s}, c_idx, ops, slices, fctx) do
+    eb = elem_bytes(s.type)
+    g_eb = if s.decay_from_a?, do: eb, else: 4
+    b_eb = if s.beta_is_f32?, do: 4, else: eb
+    outer = SymDim.mul(s.b, s.t)
+    out_ids = [s.y_id, s.state_out_id]
+
+    slots = [
+      {:q_id, :q_tok_stride, :q_off, SymDim.mul(s.hk, s.dk), eb},
+      {:k_id, :k_tok_stride, :k_off, SymDim.mul(s.hk, s.dk), eb},
+      {:v_id, :v_tok_stride, :v_off, SymDim.mul(s.hv, s.dv), eb},
+      {:g_or_a_id, :g_tok_stride, :g_off, s.hv, g_eb},
+      {:beta_or_b_id, :beta_tok_stride, :beta_off, s.hv, b_eb}
+    ]
+
+    {new_s, folded} = fold_gd_slots(s, slots, outer, out_ids, c_idx, ops, slices, fctx)
+    {{:gated_delta_step, new_s}, folded}
+  end
+
+  defp try_fold_consumer_slices({:gated_delta_verify_tree, s}, c_idx, ops, slices, fctx) do
+    eb = elem_bytes(s.type)
+    g_eb = if s.decay_from_a?, do: eb, else: 4
+    b_eb = if s.beta_is_f32?, do: 4, else: eb
+    outer = SymDim.mul(s.b, s.m)
+    out_ids = [s.y_id, s.delta_tape_id, s.k_tape_id, s.g_tape_id]
+
+    slots = [
+      {:q_id, :q_tok_stride, :q_off, SymDim.mul(s.hk, s.dk), eb},
+      {:k_id, :k_tok_stride, :k_off, SymDim.mul(s.hk, s.dk), eb},
+      {:v_id, :v_tok_stride, :v_off, SymDim.mul(s.hv, s.dv), eb},
+      {:g_or_a_id, :g_tok_stride, :g_off, s.hv, g_eb},
+      {:beta_or_b_id, :beta_tok_stride, :beta_off, s.hv, b_eb}
+    ]
+
+    {new_s, folded} = fold_gd_slots(s, slots, outer, out_ids, c_idx, ops, slices, fctx)
+    {{:gated_delta_verify_tree, new_s}, folded}
+  end
+
+  defp try_fold_consumer_slices(
+         {:rms_norm_ex, %{gate_act: ga} = s} = op,
+         c_idx,
+         ops,
+         slices,
+         fctx
+       )
+       when ga != 0 do
+    if Map.get(s, :gate_row_stride, 0) != 0 or is_nil(s.gate_id) do
+      {op, []}
+    else
+      {root, alias_off} = Lower.resolve_alias_chain(s.gate_id, fctx.aliases)
+      eb = elem_bytes(s.type)
+
+      with true <- SymDim.static_eq?(alias_off, 0),
+           %{idx: sl_idx} = sl <- Map.get(slices, root),
+           true <- sl_idx < c_idx,
+           true <- sl.elem_bytes == eb,
+           true <- no_intervening_writes?(ops, sl_idx, c_idx, [sl.src_id], fctx),
+           true <- not donation_conflicts?(s.out_id, [sl.src_id], fctx) do
+        cond do
+          SymDim.sub(s.rows, sl.outer) == 0 and SymDim.static_eq?(s.cols, sl.out_width) ->
+            new_s =
+              s
+              |> Map.put(:gate_id, sl.src_id)
+              |> Map.put(:gate_row_stride, sl.src_stride)
+              |> Map.put(:gate_off, sl.off)
+
+            {{:rms_norm_ex, new_s}, [sl.out_id]}
+
+          SymDim.static_int?(s.cols) and SymDim.static_int?(s.group_size) and
+            s.cols == s.group_size and rem(sl.out_width, s.group_size) == 0 and
+              SymDim.sub(s.rows, SymDim.mul(sl.outer, div(sl.out_width, s.group_size))) == 0 ->
+            new_gamma_mode = if s.gamma_mode == :none, do: :none, else: :per_group
+
+            new_s =
+              s
+              |> Map.put(:rows, sl.outer)
+              |> Map.put(:cols, sl.out_width)
+              |> Map.put(:gamma_mode, new_gamma_mode)
+              |> Map.put(:gate_id, sl.src_id)
+              |> Map.put(:gate_row_stride, sl.src_stride)
+              |> Map.put(:gate_off, sl.off)
+
+            {{:rms_norm_ex, new_s}, [sl.out_id]}
+
+          true ->
+            {op, []}
+        end
+      else
+        _ -> {op, []}
+      end
+    end
+  end
+
+  defp try_fold_consumer_slices(op, _c_idx, _ops, _slices, _fctx), do: {op, []}
+
+  defp fold_gd_slots(s, slots, outer, out_ids, c_idx, ops, slices, fctx) do
+    Enum.reduce(slots, {s, []}, fn {id_key, stride_key, off_key, width, eb}, {acc_s, folded} ->
+      if Map.get(acc_s, stride_key, 0) != 0 do
+        {acc_s, folded}
+      else
+        case match_slice_slot(
+               Map.fetch!(acc_s, id_key),
+               outer,
+               width,
+               eb,
+               c_idx,
+               out_ids,
+               ops,
+               slices,
+               fctx
+             ) do
+          {:ok, sl} ->
+            next_s =
+              acc_s
+              |> Map.put(id_key, sl.src_id)
+              |> Map.put(stride_key, sl.src_stride)
+              |> Map.put(off_key, sl.off)
+
+            {next_s, [sl.out_id | folded]}
+
+          :nomatch ->
+            {acc_s, folded}
+        end
+      end
+    end)
+  end
+
   ## Fused T=1 Gated Delta Step + Grouped/Gated RMSNorm
 
   def fuse_gated_delta_norm_ops(ops, input_slots, output_primary, aliases, donated_by_out) do
+    ops = fold_last_dim_slices(ops, input_slots, output_primary, aliases, donated_by_out)
     has_gd? = Enum.any?(ops, &match?({:gated_delta_step, _}, &1))
     has_rne? = Enum.any?(ops, &match?({:rms_norm_ex, _}, &1))
 
@@ -683,6 +1006,9 @@ defmodule DarkFlameMaster.Metal4Plan.Peephole do
          true <- f32_nonneg_finite?(r.eps) and is_number(r.gamma_shift),
          gamma_mode when gamma_mode in [:none, :per_group, :full] <-
            match_gd_norm_gamma_mode(gd, r),
+         true <-
+           Map.get(r, :gate_row_stride, 0) == 0 or
+             (SymDim.sub(r.rows, gd.b) == 0 and SymDim.static_eq?(r.cols, gd.hv * gd.dv)),
          true <- not Map.has_key?(fctx.aliases, r.out_id),
          {out_root, _} <- Lower.resolve_alias_chain(r.out_id, fctx.aliases),
          {st_out_root, _} <- Lower.resolve_alias_chain(gd.state_out_id, fctx.aliases),
@@ -742,7 +1068,19 @@ defmodule DarkFlameMaster.Metal4Plan.Peephole do
            cast_before_gamma?: r.cast_before_gamma?,
            round_shift?: r.round_shift?,
            gate_act: r.gate_act,
-           round_before_gate?: r.round_before_gate?
+           round_before_gate?: r.round_before_gate?,
+           q_tok_stride: Map.get(gd, :q_tok_stride, 0),
+           q_off: Map.get(gd, :q_off, 0),
+           k_tok_stride: Map.get(gd, :k_tok_stride, 0),
+           k_off: Map.get(gd, :k_off, 0),
+           v_tok_stride: Map.get(gd, :v_tok_stride, 0),
+           v_off: Map.get(gd, :v_off, 0),
+           g_tok_stride: Map.get(gd, :g_tok_stride, 0),
+           g_off: Map.get(gd, :g_off, 0),
+           beta_tok_stride: Map.get(gd, :beta_tok_stride, 0),
+           beta_off: Map.get(gd, :beta_off, 0),
+           gate_tok_stride: Map.get(r, :gate_row_stride, 0),
+           gate_off: Map.get(r, :gate_off, 0)
          }}
 
       {:ok, fused, c_idx}

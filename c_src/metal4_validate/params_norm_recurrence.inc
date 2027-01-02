@@ -3,6 +3,23 @@
 #error "Include only from c_src/dfm_metal4_plan_validate.inc"
 #endif
 
+static inline int dfm_m4_strided_width(
+    uint32_t stride,
+    uint32_t off,
+    uint64_t logical_w,
+    uint64_t *out_stride
+) {
+    if (stride == 0u) {
+        if (off != 0u) return 0;
+        *out_stride = logical_w;
+        return 1;
+    }
+    uint64_t end = 0u;
+    if (!dfm_m4_add_u64(off, logical_w, &end) || end > (uint64_t)stride) return 0;
+    *out_stride = (uint64_t)stride;
+    return 1;
+}
+
 static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
     const M4KernelMeta *meta = vc->meta;
     const DfmM4Cmd *cmd = vc->cmd;
@@ -200,7 +217,7 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
                 p.group_size > (uint32_t)INT32_MAX ||
                 (p.cols % p.group_size) != 0u ||
                 (p.flags & ~0x3Fu) != 0u || p.gate_act > 3u ||
-                p.pad0 != 0u || p.pad1 != 0u || p.pad2 != 0u) {
+                p.pad2 != 0u) {
                 return DFM_M4_E_BOUNDS;
             }
             if (!dfm_m4_f32_is_nonneg_finite(p.eps_bits) ||
@@ -221,7 +238,13 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
                 }
             }
             if (!has_preadd && (p.flags & 16u) != 0u) return DFM_M4_E_BOUNDS;
-            if (p.gate_act == 0u && (p.flags & 32u) != 0u) return DFM_M4_E_BOUNDS;
+            if (p.gate_act == 0u && ((p.flags & 32u) != 0u || p.gate_row_stride != 0u || p.gate_off != 0u)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t gate_stride = (uint64_t)p.cols;
+            if (p.gate_act != 0u && !dfm_m4_strided_width(p.gate_row_stride, p.gate_off, p.cols, &gate_stride)) {
+                return DFM_M4_E_BOUNDS;
+            }
 
             uint64_t tg_need = (p.group_size <= 128u) ? 32u : 256u;
             uint64_t total_groups = 0u, gx_tot = 0u;
@@ -252,9 +275,13 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
                 out_read_bytes[1] = g_bytes;
             }
             if (p.gate_act != 0u) {
-                if (!dfm_m4_need_buf(&rargs[2], req, eb)) return DFM_M4_E_BOUNDS;
+                uint64_t gate_bytes = 0u;
+                if (!dfm_m4_mul3_u64(p.rows, gate_stride, eb, &gate_bytes) ||
+                    !dfm_m4_need_buf(&rargs[2], gate_bytes, eb)) {
+                    return DFM_M4_E_BOUNDS;
+                }
                 rmask |= (uint16_t)(1u << 2);
-                out_read_bytes[2] = req;
+                out_read_bytes[2] = gate_bytes;
             }
             if (has_preadd) {
                 if (!dfm_m4_need_buf(&rargs[3], req, eb)) return DFM_M4_E_BOUNDS;
@@ -272,7 +299,7 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
             if (p.b == 0u || p.t == 0u || p.hk == 0u || p.hv == 0u ||
                 (p.hv % p.hk) != 0u ||
                 p.dk < 32u || p.dk > 512u || (p.dk % 32u) != 0u || p.dv == 0u ||
-                (p.flags & ~0x7Fu) != 0u || p.pad0 != 0u || p.pad1 != 0u) {
+                (p.flags & ~0x7Fu) != 0u) {
                 return DFM_M4_E_BOUNDS;
             }
             int norm_qk = (p.flags & 1u) != 0u;
@@ -310,28 +337,43 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
                 return DFM_M4_E_BOUNDS;
             }
 
-            uint64_t bt = 0u, qk_bytes = 0u, vy_bytes = 0u, g_bytes = 0u, beta_bytes = 0u, st_bytes = 0u;
+            uint64_t hk_dk = 0u, hv_dv = 0u;
+            uint64_t q_stride = 0u, k_stride = 0u, v_stride = 0u, g_stride = 0u, beta_stride = 0u;
+            if (!dfm_m4_mul_u64(p.hk, p.dk, &hk_dk) ||
+                !dfm_m4_mul_u64(p.hv, p.dv, &hv_dv) ||
+                !dfm_m4_strided_width(p.q_tok_stride, p.q_off, hk_dk, &q_stride) ||
+                !dfm_m4_strided_width(p.k_tok_stride, p.k_off, hk_dk, &k_stride) ||
+                !dfm_m4_strided_width(p.v_tok_stride, p.v_off, hv_dv, &v_stride) ||
+                !dfm_m4_strided_width(p.g_tok_stride, p.g_off, p.hv, &g_stride) ||
+                !dfm_m4_strided_width(p.beta_tok_stride, p.beta_off, p.hv, &beta_stride)) {
+                return DFM_M4_E_BOUNDS;
+            }
+
+            uint64_t bt = 0u, q_bytes = 0u, k_bytes = 0u, v_bytes = 0u, y_bytes = 0u;
+            uint64_t g_bytes = 0u, beta_bytes = 0u, st_bytes = 0u;
             uint64_t g_eb = decay_from_a ? eb : 4u;
             uint64_t beta_eb = beta_is_f32 ? 4u : eb;
             if (!dfm_m4_mul_u64(p.b, p.t, &bt) ||
-                !dfm_m4_mul4_u64(bt, p.hk, p.dk, eb, &qk_bytes) ||
-                !dfm_m4_mul4_u64(bt, p.hv, p.dv, eb, &vy_bytes) ||
-                !dfm_m4_mul3_u64(bt, p.hv, g_eb, &g_bytes) ||
-                !dfm_m4_mul3_u64(bt, p.hv, beta_eb, &beta_bytes) ||
+                !dfm_m4_mul3_u64(bt, q_stride, eb, &q_bytes) ||
+                !dfm_m4_mul3_u64(bt, k_stride, eb, &k_bytes) ||
+                !dfm_m4_mul3_u64(bt, v_stride, eb, &v_bytes) ||
+                !dfm_m4_mul3_u64(bt, hv_dv, eb, &y_bytes) ||
+                !dfm_m4_mul3_u64(bt, g_stride, g_eb, &g_bytes) ||
+                !dfm_m4_mul3_u64(bt, beta_stride, beta_eb, &beta_bytes) ||
                 !dfm_m4_mul4_u64(bhv, p.dv, p.dk, 4u, &st_bytes) ||
-                !dfm_m4_need_buf(&rargs[0], qk_bytes, eb) ||
-                !dfm_m4_need_buf(&rargs[1], qk_bytes, eb) ||
-                !dfm_m4_need_buf(&rargs[2], vy_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[0], q_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[1], k_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[2], v_bytes, eb) ||
                 !dfm_m4_need_buf(&rargs[3], g_bytes, g_eb) ||
                 !dfm_m4_need_buf(&rargs[4], beta_bytes, beta_eb) ||
                 !dfm_m4_need_buf(&rargs[8], st_bytes, 4u) ||
-                !dfm_m4_need_buf(&rargs[9], vy_bytes, eb)) {
+                !dfm_m4_need_buf(&rargs[9], y_bytes, eb)) {
                 return DFM_M4_E_BOUNDS;
             }
             rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 8));
-            out_read_bytes[0] = qk_bytes;
-            out_read_bytes[1] = qk_bytes;
-            out_read_bytes[2] = vy_bytes;
+            out_read_bytes[0] = q_bytes;
+            out_read_bytes[1] = k_bytes;
+            out_read_bytes[2] = v_bytes;
             out_read_bytes[3] = g_bytes;
             out_read_bytes[4] = beta_bytes;
             out_read_bytes[8] = st_bytes;
@@ -355,7 +397,7 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
             }
             full_wmask |= (uint16_t)((1u << 8) | (1u << 9));
             out_write_bytes[8] = st_bytes;
-            out_write_bytes[9] = vy_bytes;
+            out_write_bytes[9] = y_bytes;
             break;
         }
         case M4_FAM_GATED_GROUP_MEAN: {
@@ -566,7 +608,9 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
                        p.gamma_shift_bits != 0u) {
                 return DFM_M4_E_BOUNDS;
             }
-            if (p.gate_act == 0u && (p.norm_flags & 8u) != 0u) return DFM_M4_E_BOUNDS;
+            if (p.gate_act == 0u && ((p.norm_flags & 8u) != 0u || p.gate_tok_stride != 0u || p.gate_off != 0u)) {
+                return DFM_M4_E_BOUNDS;
+            }
 
             uint64_t bhv = 0u;
             uint64_t tg_need = (p.dv >= 64u) ? 256u : 128u;
@@ -575,27 +619,42 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
                 cmd->grid[0] != 1u || cmd->grid[1] != bhv || cmd->grid[2] != 1u) {
                 return DFM_M4_E_BOUNDS;
             }
-            uint64_t qk_bytes = 0u, vy_bytes = 0u, g_bytes = 0u, beta_bytes = 0u, st_bytes = 0u;
+            uint64_t hk_dk = 0u, hv_dv = 0u;
+            uint64_t q_stride = 0u, k_stride = 0u, v_stride = 0u, g_stride = 0u, beta_stride = 0u, gate_stride = 0u;
+            if (!dfm_m4_mul_u64(p.hk, p.dk, &hk_dk) ||
+                !dfm_m4_mul_u64(p.hv, p.dv, &hv_dv) ||
+                !dfm_m4_strided_width(p.q_tok_stride, p.q_off, hk_dk, &q_stride) ||
+                !dfm_m4_strided_width(p.k_tok_stride, p.k_off, hk_dk, &k_stride) ||
+                !dfm_m4_strided_width(p.v_tok_stride, p.v_off, hv_dv, &v_stride) ||
+                !dfm_m4_strided_width(p.g_tok_stride, p.g_off, p.hv, &g_stride) ||
+                !dfm_m4_strided_width(p.beta_tok_stride, p.beta_off, p.hv, &beta_stride) ||
+                (p.gate_act != 0u && !dfm_m4_strided_width(p.gate_tok_stride, p.gate_off, hv_dv, &gate_stride))) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t q_bytes = 0u, k_bytes = 0u, v_bytes = 0u, y_bytes = 0u;
+            uint64_t g_bytes = 0u, beta_bytes = 0u, st_bytes = 0u;
             uint64_t g_eb = decay_from_a ? eb : 4u;
             uint64_t beta_eb = beta_is_f32 ? 4u : eb;
-            if (!dfm_m4_mul4_u64(p.b, p.hk, p.dk, eb, &qk_bytes) ||
-                !dfm_m4_mul3_u64(bhv, p.dv, eb, &vy_bytes) ||
-                !dfm_m4_mul_u64(bhv, g_eb, &g_bytes) ||
-                !dfm_m4_mul_u64(bhv, beta_eb, &beta_bytes) ||
+            if (!dfm_m4_mul3_u64(p.b, q_stride, eb, &q_bytes) ||
+                !dfm_m4_mul3_u64(p.b, k_stride, eb, &k_bytes) ||
+                !dfm_m4_mul3_u64(p.b, v_stride, eb, &v_bytes) ||
+                !dfm_m4_mul3_u64(bhv, p.dv, eb, &y_bytes) ||
+                !dfm_m4_mul3_u64(p.b, g_stride, g_eb, &g_bytes) ||
+                !dfm_m4_mul3_u64(p.b, beta_stride, beta_eb, &beta_bytes) ||
                 !dfm_m4_mul4_u64(bhv, p.dv, p.dk, 4u, &st_bytes) ||
-                !dfm_m4_need_buf(&rargs[0], qk_bytes, eb) ||
-                !dfm_m4_need_buf(&rargs[1], qk_bytes, eb) ||
-                !dfm_m4_need_buf(&rargs[2], vy_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[0], q_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[1], k_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[2], v_bytes, eb) ||
                 !dfm_m4_need_buf(&rargs[3], g_bytes, g_eb) ||
                 !dfm_m4_need_buf(&rargs[4], beta_bytes, beta_eb) ||
                 !dfm_m4_need_buf(&rargs[9], st_bytes, 4u) ||
-                !dfm_m4_need_buf(&rargs[10], vy_bytes, eb)) {
+                !dfm_m4_need_buf(&rargs[10], y_bytes, eb)) {
                 return DFM_M4_E_BOUNDS;
             }
             rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 9));
-            out_read_bytes[0] = qk_bytes;
-            out_read_bytes[1] = qk_bytes;
-            out_read_bytes[2] = vy_bytes;
+            out_read_bytes[0] = q_bytes;
+            out_read_bytes[1] = k_bytes;
+            out_read_bytes[2] = v_bytes;
             out_read_bytes[3] = g_bytes;
             out_read_bytes[4] = beta_bytes;
             out_read_bytes[9] = st_bytes;
@@ -622,13 +681,17 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
                 out_read_bytes[7] = gam_bytes;
             }
             if (p.gate_act != 0u) {
-                if (!dfm_m4_need_buf(&rargs[8], vy_bytes, eb)) return DFM_M4_E_BOUNDS;
+                uint64_t gate_bytes = 0u;
+                if (!dfm_m4_mul3_u64(p.b, gate_stride, eb, &gate_bytes) ||
+                    !dfm_m4_need_buf(&rargs[8], gate_bytes, eb)) {
+                    return DFM_M4_E_BOUNDS;
+                }
                 rmask |= (uint16_t)(1u << 8);
-                out_read_bytes[8] = vy_bytes;
+                out_read_bytes[8] = gate_bytes;
             }
             full_wmask |= (uint16_t)((1u << 9) | (1u << 10));
             out_write_bytes[9] = st_bytes;
-            out_write_bytes[10] = vy_bytes;
+            out_write_bytes[10] = y_bytes;
             break;
         }
         case M4_FAM_GATED_DELTA_VERIFY_TREE: {
@@ -637,7 +700,7 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
             if (p.b == 0u || p.m == 0u || p.m > 32u || p.hk == 0u || p.hv == 0u ||
                 (p.hv % p.hk) != 0u ||
                 p.dk < 32u || p.dk > 512u || (p.dk % 32u) != 0u || p.dv == 0u ||
-                (p.flags & ~0x1Fu) != 0u || p.pad0 != 0u || p.pad1 != 0u) {
+                (p.flags & ~0x1Fu) != 0u) {
                 return DFM_M4_E_BOUNDS;
             }
             int norm_qk = (p.flags & 1u) != 0u;
@@ -667,37 +730,53 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
                 return DFM_M4_E_BOUNDS;
             }
 
-            uint64_t bm = 0u, qk_bytes = 0u, vy_bytes = 0u, g_bytes = 0u, beta_bytes = 0u;
+            uint64_t hk_dk = 0u, hv_dv = 0u;
+            uint64_t q_stride = 0u, k_stride = 0u, v_stride = 0u, g_stride = 0u, beta_stride = 0u;
+            if (!dfm_m4_mul_u64(p.hk, p.dk, &hk_dk) ||
+                !dfm_m4_mul_u64(p.hv, p.dv, &hv_dv) ||
+                !dfm_m4_strided_width(p.q_tok_stride, p.q_off, hk_dk, &q_stride) ||
+                !dfm_m4_strided_width(p.k_tok_stride, p.k_off, hk_dk, &k_stride) ||
+                !dfm_m4_strided_width(p.v_tok_stride, p.v_off, hv_dv, &v_stride) ||
+                !dfm_m4_strided_width(p.g_tok_stride, p.g_off, p.hv, &g_stride) ||
+                !dfm_m4_strided_width(p.beta_tok_stride, p.beta_off, p.hv, &beta_stride)) {
+                return DFM_M4_E_BOUNDS;
+            }
+
+            uint64_t bm = 0u, q_bytes = 0u, k_bytes = 0u, v_bytes = 0u, qk_out_bytes = 0u, vy_out_bytes = 0u;
+            uint64_t g_bytes = 0u, beta_bytes = 0u;
             uint64_t st_bytes = 0u, dtape_bytes = 0u, gtape_bytes = 0u;
             uint64_t parents_bytes = (uint64_t)p.m * 4u;
             uint64_t g_eb = decay_from_a ? eb : 4u;
             uint64_t beta_eb = beta_is_f32 ? 4u : eb;
             if (!dfm_m4_mul_u64(p.b, p.m, &bm) ||
-                !dfm_m4_mul4_u64(bm, p.hk, p.dk, eb, &qk_bytes) ||
-                !dfm_m4_mul4_u64(bm, p.hv, p.dv, eb, &vy_bytes) ||
-                !dfm_m4_mul3_u64(bm, p.hv, g_eb, &g_bytes) ||
-                !dfm_m4_mul3_u64(bm, p.hv, beta_eb, &beta_bytes) ||
+                !dfm_m4_mul3_u64(bm, q_stride, eb, &q_bytes) ||
+                !dfm_m4_mul3_u64(bm, k_stride, eb, &k_bytes) ||
+                !dfm_m4_mul3_u64(bm, v_stride, eb, &v_bytes) ||
+                !dfm_m4_mul3_u64(bm, hk_dk, eb, &qk_out_bytes) ||
+                !dfm_m4_mul3_u64(bm, hv_dv, eb, &vy_out_bytes) ||
+                !dfm_m4_mul3_u64(bm, g_stride, g_eb, &g_bytes) ||
+                !dfm_m4_mul3_u64(bm, beta_stride, beta_eb, &beta_bytes) ||
                 !dfm_m4_mul4_u64(bhv, p.dv, p.dk, 4u, &st_bytes) ||
                 !dfm_m4_mul4_u64(bm, p.hv, p.dv, 4u, &dtape_bytes) ||
                 !dfm_m4_mul3_u64(bm, p.hv, 4u, &gtape_bytes) ||
-                !dfm_m4_need_buf(&rargs[0], qk_bytes, eb) ||
-                !dfm_m4_need_buf(&rargs[1], qk_bytes, eb) ||
-                !dfm_m4_need_buf(&rargs[2], vy_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[0], q_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[1], k_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[2], v_bytes, eb) ||
                 !dfm_m4_need_buf(&rargs[3], g_bytes, g_eb) ||
                 !dfm_m4_need_buf(&rargs[4], beta_bytes, beta_eb) ||
                 !dfm_m4_need_buf(&rargs[7], parents_bytes, 4u) ||
                 !dfm_m4_need_buf(&rargs[8], st_bytes, 4u) ||
-                !dfm_m4_need_buf(&rargs[9], vy_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[9], vy_out_bytes, eb) ||
                 !dfm_m4_need_buf(&rargs[10], dtape_bytes, 4u) ||
-                !dfm_m4_need_buf(&rargs[11], qk_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[11], qk_out_bytes, eb) ||
                 !dfm_m4_need_buf(&rargs[12], gtape_bytes, 4u)) {
                 return DFM_M4_E_BOUNDS;
             }
             rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) |
                                 (1u << 4) | (1u << 7) | (1u << 8));
-            out_read_bytes[0] = qk_bytes;
-            out_read_bytes[1] = qk_bytes;
-            out_read_bytes[2] = vy_bytes;
+            out_read_bytes[0] = q_bytes;
+            out_read_bytes[1] = k_bytes;
+            out_read_bytes[2] = v_bytes;
             out_read_bytes[3] = g_bytes;
             out_read_bytes[4] = beta_bytes;
             out_read_bytes[7] = parents_bytes;
@@ -717,9 +796,9 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
             }
             wmask = (uint16_t)((1u << 9) | (1u << 10) | (1u << 11) | (1u << 12));
             full_wmask = wmask;
-            out_write_bytes[9] = vy_bytes;
+            out_write_bytes[9] = vy_out_bytes;
             out_write_bytes[10] = dtape_bytes;
-            out_write_bytes[11] = qk_bytes;
+            out_write_bytes[11] = qk_out_bytes;
             out_write_bytes[12] = gtape_bytes;
             break;
         }

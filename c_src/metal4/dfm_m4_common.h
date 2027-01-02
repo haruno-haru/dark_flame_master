@@ -275,8 +275,8 @@ struct RmsNormExParams {
     uint eps_bits;         /* f32 bits of RMSNorm eps */
     uint denom_bits;       /* f32 bits of RMSNorm denom */
     uint gamma_shift_bits; /* f32 bits of RMSNorm gamma_shift */
-    uint pad0;
-    uint pad1;
+    uint gate_row_stride;  /* 0 -> cols, else >= gate_off + cols (0 when gate_act == 0) */
+    uint gate_off;         /* 0 when gate_row_stride == 0 */
     uint pad2;
 };
 
@@ -292,8 +292,16 @@ struct GatedDeltaParams {
     uint qk_rms_eps_bits; /* f32 bits of (eps / dk), 0 when !NORMALIZE_QK */
     uint q_scale_bits;    /* f32 bits of q post-norm scale, 0 when !NORMALIZE_QK */
     uint k_scale_bits;    /* f32 bits of k post-norm scale, 0 when !NORMALIZE_QK */
-    uint pad0;
-    uint pad1;
+    uint q_tok_stride;    /* 0 -> hk * dk, else >= q_off + hk * dk */
+    uint q_off;           /* 0 when q_tok_stride == 0 */
+    uint k_tok_stride;    /* 0 -> hk * dk, else >= k_off + hk * dk */
+    uint k_off;           /* 0 when k_tok_stride == 0 */
+    uint v_tok_stride;    /* 0 -> hv * dv, else >= v_off + hv * dv */
+    uint v_off;           /* 0 when v_tok_stride == 0 */
+    uint g_tok_stride;    /* 0 -> hv, else >= g_off + hv */
+    uint g_off;           /* 0 when g_tok_stride == 0 */
+    uint beta_tok_stride; /* 0 -> hv, else >= beta_off + hv */
+    uint beta_off;        /* 0 when beta_tok_stride == 0 */
 };
 
 struct QuantGatherW4Params {
@@ -676,6 +684,18 @@ struct GatedDeltaNormParams {
     uint norm_eps_bits;
     uint norm_denom_bits;
     uint gamma_shift_bits;
+    uint q_tok_stride;    /* 0 -> hk * dk, else >= q_off + hk * dk */
+    uint q_off;           /* 0 when q_tok_stride == 0 */
+    uint k_tok_stride;    /* 0 -> hk * dk, else >= k_off + hk * dk */
+    uint k_off;           /* 0 when k_tok_stride == 0 */
+    uint v_tok_stride;    /* 0 -> hv * dv, else >= v_off + hv * dv */
+    uint v_off;           /* 0 when v_tok_stride == 0 */
+    uint g_tok_stride;    /* 0 -> hv, else >= g_off + hv */
+    uint g_off;           /* 0 when g_tok_stride == 0 */
+    uint beta_tok_stride; /* 0 -> hv, else >= beta_off + hv */
+    uint beta_off;        /* 0 when beta_tok_stride == 0 */
+    uint gate_tok_stride; /* 0 -> hv * dv, else >= gate_off + hv * dv (0 when gate_act == 0) */
+    uint gate_off;        /* 0 when gate_tok_stride == 0 */
     uint pad0;
 };
 
@@ -715,8 +735,16 @@ struct GatedDeltaVerifyTreeParams {
     uint qk_rms_eps_bits; /* f32 bits of (eps / dk), 0 when !NORMALIZE_QK */
     uint q_scale_bits;    /* f32 bits of q post-norm scale, 0 when !NORMALIZE_QK */
     uint k_scale_bits;    /* f32 bits of k post-norm scale, 0 when !NORMALIZE_QK */
-    uint pad0;
-    uint pad1;
+    uint q_tok_stride;    /* 0 -> hk * dk, else >= q_off + hk * dk */
+    uint q_off;           /* 0 when q_tok_stride == 0 */
+    uint k_tok_stride;    /* 0 -> hk * dk, else >= k_off + hk * dk */
+    uint k_off;           /* 0 when k_tok_stride == 0 */
+    uint v_tok_stride;    /* 0 -> hv * dv, else >= v_off + hv * dv */
+    uint v_off;           /* 0 when v_tok_stride == 0 */
+    uint g_tok_stride;    /* 0 -> hv, else >= g_off + hv */
+    uint g_off;           /* 0 when g_tok_stride == 0 */
+    uint beta_tok_stride; /* 0 -> hv, else >= beta_off + hv */
+    uint beta_off;        /* 0 when beta_tok_stride == 0 */
 };
 
 struct GatedDeltaCommitPathParams {

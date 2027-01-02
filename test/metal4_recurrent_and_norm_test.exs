@@ -2110,5 +2110,210 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
         end
       end
     end
+
+    @tag :gpu
+    test "last-dim slice folding eliminates slice_nd across GDN prefill, batched T=1 decode, and tree verify" do
+      if metal4_enabled?() do
+        alias DarkFlameMaster.Metal4Plan.Inspect
+
+        hk = 2
+        hv = 4
+        dk = 128
+        dv = 32
+        key_dim = hk * dk
+        val_dim = hv * dv
+        conv_dim = 2 * key_dim + val_dim
+        proj_dim = conv_dim + val_dim + 2 * hv
+
+        gdn_block = fn proj, cw, al, dtb, nw, cs, rs, b, t ->
+          mixed_qkv = Nx.slice_along_axis(proj, 0, conv_dim, axis: -1)
+          z = Nx.slice_along_axis(proj, conv_dim, val_dim, axis: -1) |> Nx.reshape({b, t, hv, dv})
+          a_in = Nx.slice_along_axis(proj, conv_dim + val_dim, hv, axis: -1)
+          b_in = Nx.slice_along_axis(proj, conv_dim + val_dim + hv, hv, axis: -1)
+
+          {co, cs2} =
+            NN.causal_depthwise_conv1d(mixed_qkv, cw, cs,
+              dilation: 1,
+              activation: :silu,
+              round_conv: true
+            )
+
+          q = Nx.slice_along_axis(co, 0, key_dim, axis: -1) |> Nx.reshape({b, t, hk, dk})
+          k = Nx.slice_along_axis(co, key_dim, key_dim, axis: -1) |> Nx.reshape({b, t, hk, dk})
+
+          v =
+            Nx.slice_along_axis(co, 2 * key_dim, val_dim, axis: -1) |> Nx.reshape({b, t, hv, dv})
+
+          {go, rs2} =
+            Recurrence.gated_delta_from_ab(q, k, v, a_in, b_in, al, dtb, rs,
+              normalize_qk: true,
+              eps: 1.0e-6
+            )
+
+          normed =
+            NN.gated_rms_norm(go, nw, z,
+              eps: 1.0e-6,
+              cast_before_gamma: true,
+              gate_activation: :silu,
+              round_before_gate: true
+            )
+
+          {normed, cs2, rs2}
+        end
+
+        for type <- [{:bf, 16}, {:f, 16}, {:f, 32}],
+            {b, t} <- [{1, 18}, {2, 1}, {2, 6}] do
+          proj = aperiodic_tensor({b, t, proj_dim}, type, 3101 + b * 31 + t, 0.25)
+          cw = aperiodic_tensor({conv_dim, 4, 1}, type, 3102, 0.25)
+          al = aperiodic_tensor({hv}, {:f, 32}, 3103, 0.5) |> Nx.subtract(1.0)
+          dtb = aperiodic_tensor({hv}, type, 3104, 0.1)
+          nw = aperiodic_tensor({dv}, type, 3105, 0.2) |> Nx.add(Nx.tensor(1.0, type: type))
+          cs = aperiodic_tensor({b, 3, conv_dim}, type, 3106, 0.2)
+          rs = aperiodic_tensor({b, hv, dv, dk}, {:f, 32}, 3107, 0.1)
+
+          fun = fn p, w, a, d, n, c, r -> gdn_block.(p, w, a, d, n, c, r, b, t) end
+          ts = [tmpls([proj, cw, al, dtb, nw]), [don_t(cs), don_t(rs)]] |> List.flatten()
+          {g, _} = Dynamic.build_graph(fun, ts, device: :gpu)
+          {:ok, plan} = Metal4Plan.compile(g)
+          {:ok, bin, _scr} = Metal4Plan.encode(plan, {})
+          {:ok, info} = Inspect.inspect_plan(bin)
+          kids = Enum.map(info.commands, & &1.kernel_id)
+          refute 70 in kids
+
+          if t == 1 do
+            assert Enum.any?(kids, &(&1 in [199, 200, 201]))
+          end
+
+          {ref_y, ref_cs, ref_rs} = fun.(proj, cw, al, dtb, nw, cs, rs)
+          cfn = compile_m4(fun, ts)
+          fb0 = GPU.metal4_bridge_info().fallback_count
+
+          {got_y, got_cs, got_rs} =
+            cfn.(
+              to_gpu(proj),
+              to_gpu(cw),
+              to_gpu(al),
+              to_gpu(dtb),
+              to_gpu(nw),
+              Nx.donatable(to_gpu(cs)),
+              Nx.donatable(to_gpu(rs))
+            )
+
+          assert GPU.metal4_bridge_info().fallback_count == fb0
+          assert_allclose(got_y, ref_y, type)
+          assert_allclose(got_cs, ref_cs, type)
+
+          if type == {:f, 32} and t >= 16 do
+            assert max_abs_diff(got_rs, ref_rs) <= 1.0e-4
+          else
+            assert_allclose(got_rs, ref_rs, type)
+          end
+        end
+
+        # Verify tree-verify path also folds all 7 last-dim slices cleanly
+        b = 1
+        m = 8
+        proj = aperiodic_tensor({b, m, proj_dim}, {:bf, 16}, 3201, 0.25)
+        cw = aperiodic_tensor({conv_dim, 4, 1}, {:bf, 16}, 3202, 0.25)
+        al = aperiodic_tensor({hv}, {:f, 32}, 3203, 0.5) |> Nx.subtract(1.0)
+        dtb = aperiodic_tensor({hv}, {:bf, 16}, 3204, 0.1)
+        nw = aperiodic_tensor({dv}, {:bf, 16}, 3205, 0.2) |> Nx.add(Nx.tensor(1.0, type: :bf16))
+        cs = aperiodic_tensor({b, 3, conv_dim}, {:bf, 16}, 3206, 0.2)
+        rs = aperiodic_tensor({b, hv, dv, dk}, {:f, 32}, 3207, 0.1)
+        parents = Nx.tensor([-1, 0, 1, 0, 3, 1, 5, 4], type: :s32)
+
+        vfun = fn p, w, a, d, n, c, r, par ->
+          mixed_qkv = Nx.slice_along_axis(p, 0, conv_dim, axis: -1)
+          z = Nx.slice_along_axis(p, conv_dim, val_dim, axis: -1) |> Nx.reshape({b, m, hv, dv})
+          a_in = Nx.slice_along_axis(p, conv_dim + val_dim, hv, axis: -1)
+          b_in = Nx.slice_along_axis(p, conv_dim + val_dim + hv, hv, axis: -1)
+
+          co =
+            NN.causal_depthwise_conv1d(mixed_qkv, w, c,
+              dilation: 1,
+              activation: :silu,
+              round_conv: true,
+              tree_parents: par
+            )
+
+          q = Nx.slice_along_axis(co, 0, key_dim, axis: -1) |> Nx.reshape({b, m, hk, dk})
+          k = Nx.slice_along_axis(co, key_dim, key_dim, axis: -1) |> Nx.reshape({b, m, hk, dk})
+
+          v =
+            Nx.slice_along_axis(co, 2 * key_dim, val_dim, axis: -1) |> Nx.reshape({b, m, hv, dv})
+
+          {go, dt, kt, gt} =
+            Recurrence.gated_delta_from_ab_verify_tree(q, k, v, a_in, b_in, a, d, r, par,
+              normalize_qk: true,
+              eps: 1.0e-6
+            )
+
+          normed =
+            NN.gated_rms_norm(go, n, z,
+              eps: 1.0e-6,
+              cast_before_gamma: true,
+              gate_activation: :silu,
+              round_before_gate: true
+            )
+
+          {normed, dt, kt, gt}
+        end
+
+        vts = tmpls([proj, cw, al, dtb, nw, cs, rs, parents])
+        {vg, _} = Dynamic.build_graph(vfun, vts, device: :gpu)
+        {:ok, vplan} = Metal4Plan.compile(vg)
+        {:ok, vbin, _} = Metal4Plan.encode(vplan, {})
+        {:ok, vinfo} = Inspect.inspect_plan(vbin)
+        refute 70 in Enum.map(vinfo.commands, & &1.kernel_id)
+
+        {ref_vn, ref_dt, ref_kt, ref_gt} = vfun.(proj, cw, al, dtb, nw, cs, rs, parents)
+
+        {got_vn, got_dt, got_kt, got_gt} =
+          compile_m4(vfun, vts).(
+            to_gpu(proj),
+            to_gpu(cw),
+            to_gpu(al),
+            to_gpu(dtb),
+            to_gpu(nw),
+            to_gpu(cs),
+            to_gpu(rs),
+            to_gpu(parents)
+          )
+
+        assert_allclose(got_vn, ref_vn, {:bf, 16})
+        assert_allclose(got_dt, ref_dt, {:bf, 16})
+        assert_allclose(got_kt, ref_kt, {:bf, 16})
+        assert_allclose(got_gt, ref_gt, {:bf, 16})
+
+        # Preserves slice_nd when the sliced tensor is also returned as a graph output
+        keep_fun = fn p, w, n, c ->
+          mixed_qkv = Nx.slice_along_axis(p, 0, conv_dim, axis: -1)
+          z = Nx.slice_along_axis(p, conv_dim, val_dim, axis: -1) |> Nx.reshape({1, 4, hv, dv})
+          {co, cs2} = NN.causal_depthwise_conv1d(mixed_qkv, w, c, dilation: 1, activation: :silu)
+
+          v =
+            Nx.slice_along_axis(co, 2 * key_dim, val_dim, axis: -1) |> Nx.reshape({1, 4, hv, dv})
+
+          normed = NN.gated_rms_norm(v, n, z, eps: 1.0e-6, gate_activation: :silu)
+          {normed, mixed_qkv, cs2}
+        end
+
+        p4 = aperiodic_tensor({1, 4, proj_dim}, {:bf, 16}, 3301, 0.25)
+        kts = [Nx.to_template(p4), Nx.to_template(cw), Nx.to_template(nw), don_t(cs)]
+        {kg, _} = Dynamic.build_graph(keep_fun, kts, device: :gpu)
+        {:ok, kplan} = Metal4Plan.compile(kg)
+        {:ok, kbin, _} = Metal4Plan.encode(kplan, {})
+        {:ok, kinfo} = Inspect.inspect_plan(kbin)
+        assert 70 in Enum.map(kinfo.commands, & &1.kernel_id)
+        {ref_kn, ref_mq, ref_kcs} = keep_fun.(p4, cw, nw, cs)
+
+        {got_kn, got_mq, got_kcs} =
+          compile_m4(keep_fun, kts).(to_gpu(p4), to_gpu(cw), to_gpu(nw), Nx.donatable(to_gpu(cs)))
+
+        assert_allclose(got_kn, ref_kn, {:bf, 16})
+        assert max_abs_diff(got_mq, ref_mq) == 0.0
+        assert_allclose(got_kcs, ref_kcs, {:bf, 16})
+      end
+    end
   end
 end

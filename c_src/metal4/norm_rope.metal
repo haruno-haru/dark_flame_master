@@ -191,7 +191,17 @@ static void dfm_rms_norm_ex_impl(
     const device T *g_row_ptr = has_gamma
         ? (gamma + ulong(g_row % p.gamma_groups) * ulong(gsz))
         : nullptr;
-    const device T *z_row = has_gate ? (gate + row_off) : nullptr;
+    const device T *z_row = nullptr;
+    if (has_gate) {
+        if (p.gate_row_stride == 0u) {
+            z_row = gate + row_off;
+        } else {
+            uint r_idx = (num_groups == 1u) ? g_row : (g_row / num_groups);
+            uint g_idx = (num_groups == 1u) ? 0u : (g_row - r_idx * num_groups);
+            ulong z_off = ulong(r_idx) * ulong(p.gate_row_stride) + ulong(p.gate_off) + ulong(g_idx) * ulong(gsz);
+            z_row = gate + z_off;
+        }
+    }
     const device T *r_row = has_preadd ? (residual + row_off) : nullptr;
 
     /* Single-simdgroup barrier-free fast path for small groups (gsz <= 128, tg = 32). */

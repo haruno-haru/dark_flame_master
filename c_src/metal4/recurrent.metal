@@ -740,12 +740,18 @@ static void dfm_gated_delta_small_t_impl(
     bool beta_is_f32 = (p.flags & 8u) != 0u;
     bool alog_is_f32 = (p.flags & 16u) != 0u;
 
-    ulong qk_base = (ulong(b_idx) * ulong(T_len) * ulong(Hk) + ulong(hk_idx)) * 128ul;
-    ulong qk_step = ulong(Hk) * 128ul;
-    ulong vy_base = (ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv) + ulong(dv_base);
-    ulong vy_step = ulong(Hv) * ulong(Dv);
-    ulong gb_base = ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx);
-    ulong gb_step = ulong(Hv);
+    ulong q_step = (p.q_tok_stride == 0u) ? (ulong(Hk) * 128ul) : ulong(p.q_tok_stride);
+    ulong q_base = ulong(b_idx) * ulong(T_len) * q_step + ulong(p.q_off) + ulong(hk_idx) * 128ul;
+    ulong k_step = (p.k_tok_stride == 0u) ? (ulong(Hk) * 128ul) : ulong(p.k_tok_stride);
+    ulong k_base = ulong(b_idx) * ulong(T_len) * k_step + ulong(p.k_off) + ulong(hk_idx) * 128ul;
+    ulong v_step = (p.v_tok_stride == 0u) ? (ulong(Hv) * ulong(Dv)) : ulong(p.v_tok_stride);
+    ulong v_base = ulong(b_idx) * ulong(T_len) * v_step + ulong(p.v_off) + ulong(hv_idx) * ulong(Dv) + ulong(dv_base);
+    ulong y_step = ulong(Hv) * ulong(Dv);
+    ulong y_base = (ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv) + ulong(dv_base);
+    ulong g_step = (p.g_tok_stride == 0u) ? ulong(Hv) : ulong(p.g_tok_stride);
+    ulong g_base = ulong(b_idx) * ulong(T_len) * g_step + ulong(p.g_off) + ulong(hv_idx);
+    ulong b_step = (p.beta_tok_stride == 0u) ? ulong(Hv) : ulong(p.beta_tok_stride);
+    ulong b_base = ulong(b_idx) * ulong(T_len) * b_step + ulong(p.beta_off) + ulong(hv_idx);
 
     device float *st_base = state_rw + (ulong(n) * ulong(Dv) + ulong(dv_base)) * 128ul;
     bool aligned_st = (ulong(st_base) & 15ul) == 0ul;
@@ -783,7 +789,9 @@ static void dfm_gated_delta_small_t_impl(
             uint r = row & 7u;
             bool is_q = (row >= 8u);
             if (r < rem) {
-                const device T *src = (is_q ? q : k) + qk_base + ulong(t0 + r) * qk_step;
+                const device T *src = is_q
+                    ? (q + q_base + ulong(t0 + r) * q_step)
+                    : (k + k_base + ulong(t0 + r) * k_step);
                 float4 vec_val = float4(
                     float(src[s_off + 0u]),
                     float(src[s_off + 1u]),
@@ -805,15 +813,16 @@ static void dfm_gated_delta_small_t_impl(
             }
         }
         if (sid == 0u && lid < rem) {
-            ulong gbi = gb_base + ulong(t0 + lid) * gb_step;
-            sm_gb[lid] = dfm_gd_compute_g_pre<T>(g_or_a, gbi, alog_f, dt_b, decay_from_a);
-            sm_gb[8u + lid] = dfm_gd_compute_beta<T>(beta_or_b, gbi, beta_from_b, beta_is_f32);
+            ulong gi = g_base + ulong(t0 + lid) * g_step;
+            ulong bi = b_base + ulong(t0 + lid) * b_step;
+            sm_gb[lid] = dfm_gd_compute_g_pre<T>(g_or_a, gi, alog_f, dt_b, decay_from_a);
+            sm_gb[8u + lid] = dfm_gd_compute_beta<T>(beta_or_b, bi, beta_from_b, beta_is_f32);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (active_sg) {
-            const device T *v_p = v + vy_base + ulong(t0) * vy_step;
-            device T *y_p = y + vy_base + ulong(t0) * vy_step;
+            const device T *v_p = v + v_base + ulong(t0) * v_step;
+            device T *y_p = y + y_base + ulong(t0) * y_step;
             for (uint r_t = 0u; r_t < rem; r_t++) {
                 float gt = sm_gb[r_t];
                 float bt = sm_gb[8u + r_t];
@@ -843,8 +852,8 @@ static void dfm_gated_delta_small_t_impl(
                         y_p[r] = T(out);
                     }
                 }
-                v_p += vy_step;
-                y_p += vy_step;
+                v_p += v_step;
+                y_p += y_step;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -926,12 +935,18 @@ __attribute__((always_inline)) static inline void dfm_gated_delta_chunked_16b_im
     uint dv_sg = dv0 + sg_v * 16u;
     uint kbase = sg_k * 64u;
 
-    ulong qk_base = (ulong(b_idx) * ulong(T_len) * ulong(Hk) + ulong(hk_idx)) * 128ul;
-    ulong qk_step = ulong(Hk) * 128ul;
-    ulong vy_base = (ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv) + ulong(dv_sg);
-    ulong vy_step = ulong(Hv) * ulong(Dv);
-    ulong gb_base = ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx);
-    ulong gb_step = ulong(Hv);
+    ulong q_step = (p.q_tok_stride == 0u) ? (ulong(Hk) * 128ul) : ulong(p.q_tok_stride);
+    ulong q_base = ulong(b_idx) * ulong(T_len) * q_step + ulong(p.q_off) + ulong(hk_idx) * 128ul;
+    ulong k_step = (p.k_tok_stride == 0u) ? (ulong(Hk) * 128ul) : ulong(p.k_tok_stride);
+    ulong k_base = ulong(b_idx) * ulong(T_len) * k_step + ulong(p.k_off) + ulong(hk_idx) * 128ul;
+    ulong v_step = (p.v_tok_stride == 0u) ? (ulong(Hv) * ulong(Dv)) : ulong(p.v_tok_stride);
+    ulong v_base = ulong(b_idx) * ulong(T_len) * v_step + ulong(p.v_off) + ulong(hv_idx) * ulong(Dv) + ulong(dv_sg);
+    ulong y_step = ulong(Hv) * ulong(Dv);
+    ulong y_base = (ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv) + ulong(dv_sg);
+    ulong g_step = (p.g_tok_stride == 0u) ? ulong(Hv) : ulong(p.g_tok_stride);
+    ulong g_base = ulong(b_idx) * ulong(T_len) * g_step + ulong(p.g_off) + ulong(hv_idx);
+    ulong b_step = (p.beta_tok_stride == 0u) ? ulong(Hv) : ulong(p.beta_tok_stride);
+    ulong b_base = ulong(b_idx) * ulong(T_len) * b_step + ulong(p.beta_off) + ulong(hv_idx);
     device float *st_sg = state_rw + (ulong(n) * ulong(Dv) + ulong(dv_sg)) * 128ul + ulong(kbase);
 
     constexpr auto d_rd   = matmul2d_descriptor(32, 16, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -997,7 +1012,7 @@ __attribute__((always_inline)) static inline void dfm_gated_delta_chunked_16b_im
             bool is_q = (row >= 16u);
             uint gt_idx = c0 + r;
             dfm_gd_load_kq_row_128_half<T, NEEDS_ROW_SCALE>(
-                (is_q ? q : k) + qk_base + ulong(gt_idx) * qk_step,
+                is_q ? (q + q_base + ulong(gt_idx) * q_step) : (k + k_base + ulong(gt_idx) * k_step),
                 sm_kq + row * 128u,
                 sm_sc + 64u + row,
                 gt_idx < T_len,
@@ -1013,10 +1028,10 @@ __attribute__((always_inline)) static inline void dfm_gated_delta_chunked_16b_im
             uint gt_idx = c0 + r;
             bool in_chunk = (r < 16u) && (gt_idx < T_len);
             float gv = in_chunk
-                ? dfm_gd_compute_g_pre<T>(g_or_a, gb_base + ulong(gt_idx) * gb_step, alog_f, dt_b, decay_from_a)
+                ? dfm_gd_compute_g_pre<T>(g_or_a, g_base + ulong(gt_idx) * g_step, alog_f, dt_b, decay_from_a)
                 : 1.0f;
             float bv = in_chunk
-                ? dfm_gd_compute_beta<T>(beta_or_b, gb_base + ulong(gt_idx) * gb_step, beta_from_b, beta_is_f32)
+                ? dfm_gd_compute_beta<T>(beta_or_b, b_base + ulong(gt_idx) * b_step, beta_from_b, beta_is_f32)
                 : 0.0f;
             if (r < 16u) {
                 sm_sc[r] = gv;
@@ -1169,7 +1184,7 @@ __attribute__((always_inline)) static inline void dfm_gated_delta_chunked_16b_im
                     float ks_r = NEEDS_ROW_SCALE ? sm_sc[64u + row] : 1.0f;
                     float hk_tot = (hkq_hi[i] + my_red[row * 16u + col]) * ks_r;
                     uint gt_idx = c0 + row;
-                    float vv = (gt_idx < T_len) ? float(v[vy_base + ulong(gt_idx) * vy_step + col]) : 0.0f;
+                    float vv = (gt_idx < T_len) ? float(v[v_base + ulong(gt_idx) * v_step + col]) : 0.0f;
                     float rv = sm_sc[16u + row] * (vv - sm_sc[32u + row] * hk_tot);
                     my_red[row * 16u + col] = rv;
                     lm_r = max(lm_r, fabs(rv));
@@ -1239,7 +1254,7 @@ __attribute__((always_inline)) static inline void dfm_gated_delta_chunked_16b_im
                 uint r = uint(idx[1]);
                 uint c = uint(idx[0]);
                 if (c0 + r < T_len) {
-                    y[vy_base + ulong(c0 + r) * vy_step + c] =
+                    y[y_base + ulong(c0 + r) * y_step + c] =
                         T(fma(y_intra[i], m_d_scale, my_red[256u + r * 16u + c]));
                 }
             }
@@ -1369,12 +1384,18 @@ __attribute__((always_inline)) static inline void dfm_gated_delta_chunked_f32_im
     uint dv_sg = dv0 + sg_v * 16u;
     uint kbase = sg_k * 64u;
 
-    ulong qk_base = (ulong(b_idx) * ulong(T_len) * ulong(Hk) + ulong(hk_idx)) * 128ul;
-    ulong qk_step = ulong(Hk) * 128ul;
-    ulong vy_base = (ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv) + ulong(dv_sg);
-    ulong vy_step = ulong(Hv) * ulong(Dv);
-    ulong gb_base = ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx);
-    ulong gb_step = ulong(Hv);
+    ulong q_step = (p.q_tok_stride == 0u) ? (ulong(Hk) * 128ul) : ulong(p.q_tok_stride);
+    ulong q_base = ulong(b_idx) * ulong(T_len) * q_step + ulong(p.q_off) + ulong(hk_idx) * 128ul;
+    ulong k_step = (p.k_tok_stride == 0u) ? (ulong(Hk) * 128ul) : ulong(p.k_tok_stride);
+    ulong k_base = ulong(b_idx) * ulong(T_len) * k_step + ulong(p.k_off) + ulong(hk_idx) * 128ul;
+    ulong v_step = (p.v_tok_stride == 0u) ? (ulong(Hv) * ulong(Dv)) : ulong(p.v_tok_stride);
+    ulong v_base = ulong(b_idx) * ulong(T_len) * v_step + ulong(p.v_off) + ulong(hv_idx) * ulong(Dv) + ulong(dv_sg);
+    ulong y_step = ulong(Hv) * ulong(Dv);
+    ulong y_base = (ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv) + ulong(dv_sg);
+    ulong g_step = (p.g_tok_stride == 0u) ? ulong(Hv) : ulong(p.g_tok_stride);
+    ulong g_base = ulong(b_idx) * ulong(T_len) * g_step + ulong(p.g_off) + ulong(hv_idx);
+    ulong b_step = (p.beta_tok_stride == 0u) ? ulong(Hv) : ulong(p.beta_tok_stride);
+    ulong b_base = ulong(b_idx) * ulong(T_len) * b_step + ulong(p.beta_off) + ulong(hv_idx);
     device float *st_sg = state_rw + (ulong(n) * ulong(Dv) + ulong(dv_sg)) * 128ul + ulong(kbase);
 
     constexpr auto d_rd   = matmul2d_descriptor(32, 16, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -1432,7 +1453,7 @@ __attribute__((always_inline)) static inline void dfm_gated_delta_chunked_f32_im
             bool is_q = (row >= 16u);
             uint gt_idx = c0 + r;
             dfm_gd_load_kq_row_128_f32(
-                (is_q ? q : k) + qk_base + ulong(gt_idx) * qk_step,
+                is_q ? (q + q_base + ulong(gt_idx) * q_step) : (k + k_base + ulong(gt_idx) * k_step),
                 sm_kq + row * 128u,
                 gt_idx < T_len,
                 norm_qk,
@@ -1446,10 +1467,10 @@ __attribute__((always_inline)) static inline void dfm_gated_delta_chunked_f32_im
             uint gt_idx = c0 + r;
             bool in_chunk = (r < 16u) && (gt_idx < T_len);
             float gv = in_chunk
-                ? dfm_gd_compute_g_pre<float>(g_or_a, gb_base + ulong(gt_idx) * gb_step, alog_f, dt_b, decay_from_a)
+                ? dfm_gd_compute_g_pre<float>(g_or_a, g_base + ulong(gt_idx) * g_step, alog_f, dt_b, decay_from_a)
                 : 1.0f;
             float bv = in_chunk
-                ? dfm_gd_compute_beta<float>(beta_or_b, gb_base + ulong(gt_idx) * gb_step, beta_from_b, beta_is_f32)
+                ? dfm_gd_compute_beta<float>(beta_or_b, b_base + ulong(gt_idx) * b_step, beta_from_b, beta_is_f32)
                 : 0.0f;
             if (r < 16u) {
                 sm_sc[r] = gv;
@@ -1525,7 +1546,7 @@ __attribute__((always_inline)) static inline void dfm_gated_delta_chunked_f32_im
                 if (row < 16u) {
                     float hk_tot = hkq[i] + my_red[row * 16u + col];
                     uint gt_idx = c0 + row;
-                    float vv = (gt_idx < T_len) ? v[vy_base + ulong(gt_idx) * vy_step + col] : 0.0f;
+                    float vv = (gt_idx < T_len) ? v[v_base + ulong(gt_idx) * v_step + col] : 0.0f;
                     my_red[row * 16u + col] = sm_sc[16u + row] * (vv - sm_sc[32u + row] * hk_tot);
                 } else {
                     uint r = row - 16u;
@@ -1545,7 +1566,7 @@ __attribute__((always_inline)) static inline void dfm_gated_delta_chunked_f32_im
                 uint r = uint(idx[1]);
                 uint c = uint(idx[0]);
                 if (c0 + r < T_len) {
-                    y[vy_base + ulong(c0 + r) * vy_step + c] = y_intra[i] + my_red[256u + r * 16u + c];
+                    y[y_base + ulong(c0 + r) * y_step + c] = y_intra[i] + my_red[256u + r * 16u + c];
                 }
             }
             #pragma clang loop unroll(full)
@@ -1631,21 +1652,28 @@ static void dfm_gated_delta_step_impl(
     uint dv_idx = tgid.x * 4u + sid;
     if (dv_idx >= Dv) return;
 
-    ulong qk_base = (ulong(b_idx) * ulong(T_len) * ulong(Hk) + ulong(hk_idx)) * ulong(Dk);
-    ulong qk_step = ulong(Hk) * ulong(Dk);
-    ulong vy_base = (ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv);
-    ulong vy_step = ulong(Hv) * ulong(Dv);
-    ulong gb_base = ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx);
-    ulong gb_step = ulong(Hv);
+    ulong q_step = (p.q_tok_stride == 0u) ? (ulong(Hk) * ulong(Dk)) : ulong(p.q_tok_stride);
+    ulong q_base = ulong(b_idx) * ulong(T_len) * q_step + ulong(p.q_off) + ulong(hk_idx) * ulong(Dk);
+    ulong k_step = (p.k_tok_stride == 0u) ? (ulong(Hk) * ulong(Dk)) : ulong(p.k_tok_stride);
+    ulong k_base = ulong(b_idx) * ulong(T_len) * k_step + ulong(p.k_off) + ulong(hk_idx) * ulong(Dk);
+    ulong v_step = (p.v_tok_stride == 0u) ? (ulong(Hv) * ulong(Dv)) : ulong(p.v_tok_stride);
+    ulong v_base = ulong(b_idx) * ulong(T_len) * v_step + ulong(p.v_off) + ulong(hv_idx) * ulong(Dv);
+    ulong y_step = ulong(Hv) * ulong(Dv);
+    ulong y_base = (ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv);
+    ulong g_step = (p.g_tok_stride == 0u) ? ulong(Hv) : ulong(p.g_tok_stride);
+    ulong g_base = ulong(b_idx) * ulong(T_len) * g_step + ulong(p.g_off) + ulong(hv_idx);
+    ulong b_step = (p.beta_tok_stride == 0u) ? ulong(Hv) : ulong(p.beta_tok_stride);
+    ulong b_base = ulong(b_idx) * ulong(T_len) * b_step + ulong(p.beta_off) + ulong(hv_idx);
     ulong mask_base = ulong(b_idx) * ulong(T_len);
 
     device float *st_ptr = state_rw + (ulong(n) * ulong(Dv) + ulong(dv_idx)) * ulong(Dk);
 
-    const device T *q_p = q + qk_base;
-    const device T *k_p = k + qk_base;
-    const device T *v_p = v + vy_base;
-    device T *y_p = y + vy_base;
-    ulong gb_idx = gb_base;
+    const device T *q_p = q + q_base;
+    const device T *k_p = k + k_base;
+    const device T *v_p = v + v_base;
+    device T *y_p = y + y_base;
+    ulong g_idx = g_base;
+    ulong b_idx_el = b_base;
     float alog_f = dfm_gd_load_alog<T>(a_log, hv_idx, decay_from_a, alog_is_f32);
     float dt_b = decay_from_a ? float(dt_bias[hv_idx]) : 0.0f;
 
@@ -1663,8 +1691,8 @@ static void dfm_gated_delta_step_impl(
             float gt = 0.0f;
             float bt = 0.0f;
             if (lid == 0u) {
-                gt = dfm_gd_compute_g_pre<T>(g_or_a, gb_idx, alog_f, dt_b, decay_from_a);
-                bt = dfm_gd_compute_beta<T>(beta_or_b, gb_idx, beta_from_b, beta_is_f32);
+                gt = dfm_gd_compute_g_pre<T>(g_or_a, g_idx, alog_f, dt_b, decay_from_a);
+                bt = dfm_gd_compute_beta<T>(beta_or_b, b_idx_el, beta_from_b, beta_is_f32);
             }
             gt = simd_broadcast(gt, 0);
             bt = simd_broadcast(bt, 0);
@@ -1725,11 +1753,12 @@ static void dfm_gated_delta_step_impl(
                 y_p[dv_idx] = T(out);
             }
 
-            q_p += qk_step;
-            k_p += qk_step;
-            v_p += vy_step;
-            y_p += vy_step;
-            gb_idx += gb_step;
+            q_p += q_step;
+            k_p += k_step;
+            v_p += v_step;
+            y_p += y_step;
+            g_idx += g_step;
+            b_idx_el += b_step;
         }
         st4[lid] = sv;
         return;
@@ -1752,8 +1781,8 @@ static void dfm_gated_delta_step_impl(
             float gt = 0.0f;
             float bt = 0.0f;
             if (lid == 0u) {
-                gt = dfm_gd_compute_g_pre<T>(g_or_a, gb_idx, alog_f, dt_b, decay_from_a);
-                bt = dfm_gd_compute_beta<T>(beta_or_b, gb_idx, beta_from_b, beta_is_f32);
+                gt = dfm_gd_compute_g_pre<T>(g_or_a, g_idx, alog_f, dt_b, decay_from_a);
+                bt = dfm_gd_compute_beta<T>(beta_or_b, b_idx_el, beta_from_b, beta_is_f32);
             }
             gt = simd_broadcast(gt, 0);
             bt = simd_broadcast(bt, 0);
@@ -1830,11 +1859,12 @@ static void dfm_gated_delta_step_impl(
             y_p[dv_idx] = T(0.0f);
         }
 
-        q_p += qk_step;
-        k_p += qk_step;
-        v_p += vy_step;
-        y_p += vy_step;
-        gb_idx += gb_step;
+        q_p += q_step;
+        k_p += k_step;
+        v_p += v_step;
+        y_p += y_step;
+        g_idx += g_step;
+        b_idx_el += b_step;
     }
 
     for (uint i = 0u; i < n_per_t; i++) {
@@ -2082,29 +2112,40 @@ static void dfm_gated_delta_step_norm_impl(
     bool beta_is_f32 = (p.gd_flags & 8u) != 0u;
     bool alog_is_f32 = (p.gd_flags & 16u) != 0u;
 
-    ulong qk_base = (ulong(b_idx) * ulong(Hk) + ulong(hk_idx)) * ulong(Dk);
-    ulong vy_base = ulong(n) * ulong(Dv);
+    ulong q_stride = (p.q_tok_stride == 0u) ? (ulong(Hk) * ulong(Dk)) : ulong(p.q_tok_stride);
+    ulong q_base = ulong(b_idx) * q_stride + ulong(p.q_off) + ulong(hk_idx) * ulong(Dk);
+    ulong k_stride = (p.k_tok_stride == 0u) ? (ulong(Hk) * ulong(Dk)) : ulong(p.k_tok_stride);
+    ulong k_base = ulong(b_idx) * k_stride + ulong(p.k_off) + ulong(hk_idx) * ulong(Dk);
+    ulong v_stride = (p.v_tok_stride == 0u) ? (ulong(Hv) * ulong(Dv)) : ulong(p.v_tok_stride);
+    ulong v_base = ulong(b_idx) * v_stride + ulong(p.v_off) + ulong(hv_idx) * ulong(Dv);
+    ulong g_stride = (p.g_tok_stride == 0u) ? ulong(Hv) : ulong(p.g_tok_stride);
+    ulong g_idx = ulong(b_idx) * g_stride + ulong(p.g_off) + ulong(hv_idx);
+    ulong b_stride = (p.beta_tok_stride == 0u) ? ulong(Hv) : ulong(p.beta_tok_stride);
+    ulong b_idx_el = ulong(b_idx) * b_stride + ulong(p.beta_off) + ulong(hv_idx);
+    ulong gate_stride = (p.gate_tok_stride == 0u) ? (ulong(Hv) * ulong(Dv)) : ulong(p.gate_tok_stride);
+    ulong gate_base = ulong(b_idx) * gate_stride + ulong(p.gate_off) + ulong(hv_idx) * ulong(Dv);
+    ulong out_base = ulong(n) * ulong(Dv);
 
     /* Load & normalize Q, K and compute (gt, bt) once per head. */
     if (sid == 0u) {
         float eps_qk = norm_qk ? as_type<float>(p.qk_rms_eps_bits) : 0.0f;
         float k_sc = norm_qk ? as_type<float>(p.k_scale_bits) : 1.0f;
-        dfm_gd_norm_load_qk_once<T>(k + qk_base, sm_k, Dk, norm_qk, eps_qk, k_sc, lid);
+        dfm_gd_norm_load_qk_once<T>(k + k_base, sm_k, Dk, norm_qk, eps_qk, k_sc, lid);
     } else if (sid == 1u) {
         float eps_qk = norm_qk ? as_type<float>(p.qk_rms_eps_bits) : 0.0f;
         float q_sc = norm_qk ? as_type<float>(p.q_scale_bits) : 1.0f;
-        dfm_gd_norm_load_qk_once<T>(q + qk_base, sm_q, Dk, norm_qk, eps_qk, q_sc, lid);
+        dfm_gd_norm_load_qk_once<T>(q + q_base, sm_q, Dk, norm_qk, eps_qk, q_sc, lid);
     } else if (sid == 2u && lid == 0u) {
         float alog_f = dfm_gd_load_alog<T>(a_log, hv_idx, decay_from_a, alog_is_f32);
         float dt_b = decay_from_a ? float(dt_bias[hv_idx]) : 0.0f;
-        sm_gb[0] = dfm_gd_compute_g_pre<T>(g_or_a, ulong(n), alog_f, dt_b, decay_from_a);
-        sm_gb[1] = dfm_gd_compute_beta<T>(beta_or_b, ulong(n), beta_from_b, beta_is_f32);
+        sm_gb[0] = dfm_gd_compute_g_pre<T>(g_or_a, g_idx, alog_f, dt_b, decay_from_a);
+        sm_gb[1] = dfm_gd_compute_beta<T>(beta_or_b, b_idx_el, beta_from_b, beta_is_f32);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float gt = sm_gb[0];
     float bt = sm_gb[1];
-    const device T *v_head = v + vy_base;
+    const device T *v_head = v + v_base;
     device float *state_head = state_rw + ulong(n) * ulong(Dv) * ulong(Dk);
 
     /* Stream f32 recurrence state rows across simdgroups, writing T-rounded y into SMEM. */
@@ -2190,8 +2231,8 @@ static void dfm_gated_delta_step_norm_impl(
     const device T *g_head = has_gamma
         ? (gamma + ulong(hv_idx % p.gamma_groups) * ulong(Dv))
         : nullptr;
-    const device T *z_head = (gate_act != 0u) ? (gate + vy_base) : nullptr;
-    device T *out_head = out + vy_base;
+    const device T *z_head = (gate_act != 0u) ? (gate + gate_base) : nullptr;
+    device T *out_head = out + out_base;
 
     if (Dv <= 128u) {
         if (sid != 0u) return;
@@ -2372,12 +2413,22 @@ static void dfm_gated_delta_verify_tree_impl(
     bool beta_is_f32 = (p.flags & 8u) != 0u;
     bool alog_is_f32 = (p.flags & 16u) != 0u;
 
-    ulong qk_base = (ulong(b_idx) * ulong(M) * ulong(Hk) + ulong(hk_idx)) * ulong(Dk);
-    ulong qk_step = ulong(Hk) * ulong(Dk);
-    ulong vy_head_base = (ulong(b_idx) * ulong(M) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv);
-    ulong vy_step = ulong(Hv) * ulong(Dv);
-    ulong gb_base = ulong(b_idx) * ulong(M) * ulong(Hv) + ulong(hv_idx);
-    ulong gb_step = ulong(Hv);
+    ulong q_step = (p.q_tok_stride == 0u) ? (ulong(Hk) * ulong(Dk)) : ulong(p.q_tok_stride);
+    ulong q_base = ulong(b_idx) * ulong(M) * q_step + ulong(p.q_off) + ulong(hk_idx) * ulong(Dk);
+    ulong k_step = (p.k_tok_stride == 0u) ? (ulong(Hk) * ulong(Dk)) : ulong(p.k_tok_stride);
+    ulong k_base = ulong(b_idx) * ulong(M) * k_step + ulong(p.k_off) + ulong(hk_idx) * ulong(Dk);
+    ulong kt_step = ulong(Hk) * ulong(Dk);
+    ulong kt_base = (ulong(b_idx) * ulong(M) * ulong(Hk) + ulong(hk_idx)) * ulong(Dk);
+    ulong v_step = (p.v_tok_stride == 0u) ? (ulong(Hv) * ulong(Dv)) : ulong(p.v_tok_stride);
+    ulong v_head_base = ulong(b_idx) * ulong(M) * v_step + ulong(p.v_off) + ulong(hv_idx) * ulong(Dv);
+    ulong y_step = ulong(Hv) * ulong(Dv);
+    ulong y_head_base = (ulong(b_idx) * ulong(M) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv);
+    ulong g_step = (p.g_tok_stride == 0u) ? ulong(Hv) : ulong(p.g_tok_stride);
+    ulong g_base = ulong(b_idx) * ulong(M) * g_step + ulong(p.g_off) + ulong(hv_idx);
+    ulong b_step = (p.beta_tok_stride == 0u) ? ulong(Hv) : ulong(p.beta_tok_stride);
+    ulong b_base = ulong(b_idx) * ulong(M) * b_step + ulong(p.beta_off) + ulong(hv_idx);
+    ulong gt_step = ulong(Hv);
+    ulong gt_base = ulong(b_idx) * ulong(M) * ulong(Hv) + ulong(hv_idx);
 
     float qk_rms_eps = norm_qk ? as_type<float>(p.qk_rms_eps_bits) : 0.0f;
     float q_scale = norm_qk ? as_type<float>(p.q_scale_bits) : 1.0f;
@@ -2389,13 +2440,12 @@ static void dfm_gated_delta_verify_tree_impl(
         sm_parents[lid] = (lid == 0u || p_raw < 0 || p_raw >= int(lid)) ? -1 : p_raw;
         float alog_f = dfm_gd_load_alog<T>(a_log, hv_idx, decay_from_a, alog_is_f32);
         float dt_b = decay_from_a ? float(dt_bias[hv_idx]) : 0.0f;
-        ulong gbi = gb_base + ulong(lid) * gb_step;
-        float gv = dfm_gd_compute_g_pre<T>(g_or_a, gbi, alog_f, dt_b, decay_from_a);
-        float bv = dfm_gd_compute_beta<T>(beta_or_b, gbi, beta_from_b, beta_is_f32);
+        float gv = dfm_gd_compute_g_pre<T>(g_or_a, g_base + ulong(lid) * g_step, alog_f, dt_b, decay_from_a);
+        float bv = dfm_gd_compute_beta<T>(beta_or_b, b_base + ulong(lid) * b_step, beta_from_b, beta_is_f32);
         sm_g[lid] = gv;
         sm_beta[lid] = bv;
         if (write_g_tape) {
-            g_tape[gbi] = gv;
+            g_tape[gt_base + ulong(lid) * gt_step] = gv;
         }
     }
 
@@ -2404,11 +2454,11 @@ static void dfm_gated_delta_verify_tree_impl(
          * once cooperatively per TG, stream read-only sv0[0..7] into registers once, and run
          * 8 parallel lanes per SG on the scalar tree recurrence with zero inner-loop shuffles. */
         for (uint i = sid; i < M; i += 4u) {
-            const device T *kp = k + qk_base + ulong(i) * qk_step;
+            const device T *kp = k + k_base + ulong(i) * k_step;
             vec<T, 4> kt = dfm_gd_load_norm_vec4_128<T>(kp, norm_qk, qk_rms_eps, k_scale, lid);
             reinterpret_cast<threadgroup vec<T, 4> *>(sm_k + i * 128u)[lid] = kt;
             if (write_k_tape) {
-                device T *kdst = k_tape + qk_base + ulong(i) * qk_step + lid * 4u;
+                device T *kdst = k_tape + kt_base + ulong(i) * kt_step + lid * 4u;
                 kdst[0] = kt.x;
                 kdst[1] = kt.y;
                 kdst[2] = kt.z;
@@ -2464,7 +2514,8 @@ static void dfm_gated_delta_verify_tree_impl(
             }
         }
 
-        ulong vy_lane = vy_head_base + ulong(dv_base + lid);
+        ulong v_lane = v_head_base + ulong(dv_base + lid);
+        ulong y_lane = y_head_base + ulong(dv_base + lid);
         bool active_lane = (lid < 8u) && ((dv_base + lid) < Dv);
 
         /* Process nodes in chunks of 4: preload Q[i0..i0+3] and K-Q ancestor dots once per TG. */
@@ -2472,7 +2523,7 @@ static void dfm_gated_delta_verify_tree_impl(
             uint chunk_n = min(4u, M - i0);
             if (sid < chunk_n) {
                 uint i = i0 + sid;
-                const device T *qp = q + qk_base + ulong(i) * qk_step;
+                const device T *qp = q + q_base + ulong(i) * q_step;
                 vec<T, 4> qt = dfm_gd_load_norm_vec4_128<T>(qp, norm_qk, qk_rms_eps, q_scale, lid);
                 reinterpret_cast<threadgroup vec<T, 4> *>(sm_q + sid * 128u)[lid] = qt;
                 float4 qi = float4(qt);
@@ -2532,10 +2583,11 @@ static void dfm_gated_delta_verify_tree_impl(
                             cur = sm_parents[uint(cur)];
                         }
                         kv_mem = fma(decay, my_s0k, kv_mem);
-                        ulong vy_idx = vy_lane + ulong(i) * vy_step;
-                        float delta_i = (float(v[vy_idx]) - kv_mem) * sm_beta[i];
+                        ulong v_idx = v_lane + ulong(i) * v_step;
+                        ulong y_idx = y_lane + ulong(i) * y_step;
+                        float delta_i = (float(v[v_idx]) - kv_mem) * sm_beta[i];
                         sm_delta[(sid * 16u + i) * 8u + lid] = delta_i;
-                        delta_tape[vy_idx] = delta_i;
+                        delta_tape[y_idx] = delta_i;
 
                         float out = 0.0f;
                         decay = 1.0f;
@@ -2547,7 +2599,7 @@ static void dfm_gated_delta_verify_tree_impl(
                             cur = sm_parents[uint(cur)];
                         }
                         out = fma(decay, my_s0q, out);
-                        y[vy_idx] = T(out);
+                        y[y_idx] = T(out);
                     }
                 }
             }
@@ -2559,12 +2611,13 @@ static void dfm_gated_delta_verify_tree_impl(
     /* General path: Dk <= 512 (Dk % 32 == 0) or M > 16 (4 rows/TG, 1 row/SG). */
     uint dv_idx = tgid.x * 4u + sid;
     bool active_sg = (dv_idx < Dv);
-    ulong vy_base = vy_head_base + ulong(dv_idx);
+    ulong v_base = v_head_base + ulong(dv_idx);
+    ulong y_base = y_head_base + ulong(dv_idx);
 
     uint n_per_t = Dk >> 5;
     float inv_dk = 1.0f / float(Dk);
     for (uint i = sid; i < M; i += 4u) {
-        const device T *kp = k + qk_base + ulong(i) * qk_step;
+        const device T *kp = k + k_base + ulong(i) * k_step;
         float k_inv_rms = 1.0f;
         if (norm_qk) {
             float k_sq = 0.0f;
@@ -2583,7 +2636,7 @@ static void dfm_gated_delta_verify_tree_impl(
             sm_kinv[i] = k_inv_rms;
         }
         if (write_k_tape) {
-            device T *kdst = k_tape + qk_base + ulong(i) * qk_step;
+            device T *kdst = k_tape + kt_base + ulong(i) * kt_step;
             for (uint d = 0u; d < n_per_t; d++) {
                 uint s_idx = n_per_t * lid + d;
                 float ke = float(kp[s_idx]);
@@ -2605,8 +2658,8 @@ static void dfm_gated_delta_verify_tree_impl(
     }
 
     for (uint i = 0u; i < M; i++) {
-        const device T *kp_i = k + qk_base + ulong(i) * qk_step;
-        const device T *qp_i = q + qk_base + ulong(i) * qk_step;
+        const device T *kp_i = k + k_base + ulong(i) * k_step;
+        const device T *qp_i = q + q_base + ulong(i) * q_step;
         float k_inv_i = sm_kinv[i];
 
         float ki_reg[16];
@@ -2630,7 +2683,7 @@ static void dfm_gated_delta_verify_tree_impl(
         float decay = sm_g[i];
         int cur = sm_parents[i];
         while (cur >= 0) {
-            const device T *kp_c = k + qk_base + ulong(cur) * qk_step;
+            const device T *kp_c = k + k_base + ulong(cur) * k_step;
             float k_inv_c = sm_kinv[uint(cur)];
             float gkk = 0.0f;
             for (uint d = 0u; d < n_per_t; d++) {
@@ -2654,9 +2707,9 @@ static void dfm_gated_delta_verify_tree_impl(
         }
         if (lid == 0u) {
             kv_mem = fma(decay, s0k, kv_mem);
-            float delta_i = (float(v[vy_base + ulong(i) * vy_step]) - kv_mem) * sm_beta[i];
+            float delta_i = (float(v[v_base + ulong(i) * v_step]) - kv_mem) * sm_beta[i];
             sm_delta[sid * 32u + i] = delta_i;
-            delta_tape[vy_base + ulong(i) * vy_step] = delta_i;
+            delta_tape[y_base + ulong(i) * y_step] = delta_i;
         }
 
         float q_inv_i = 1.0f;
@@ -2701,7 +2754,7 @@ static void dfm_gated_delta_verify_tree_impl(
                     gkq = fma(ki_reg[d], qi_reg[d], gkq);
                 }
             } else {
-                const device T *kp_c = k + qk_base + ulong(cur) * qk_step;
+                const device T *kp_c = k + k_base + ulong(cur) * k_step;
                 float k_inv_c = sm_kinv[uint(cur)];
                 for (uint d = 0u; d < n_per_t; d++) {
                     uint s_idx = n_per_t * lid + d;
@@ -2725,7 +2778,7 @@ static void dfm_gated_delta_verify_tree_impl(
         }
         if (lid == 0u) {
             out = fma(decay, s0q, out);
-            y[vy_base + ulong(i) * vy_step] = T(out);
+            y[y_base + ulong(i) * y_step] = T(out);
         }
     }
 }

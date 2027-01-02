@@ -4650,6 +4650,51 @@ static void test_conv1d_and_rms_norm_ex_validation(void) {
     plen = pack_plan(plan, sizeof(plan), &rc, 1u, 0u, 0u);
     CHECK(validate_plan_no_jit(&ctx, plan, plen, r_ins, 4u, r_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
 
+    /* Strided gate input on RmsNormEx: accept valid (gate_row_stride, gate_off) and reject OOB/misconfigured */
+    {
+        DfmM4BufBinding r_ins_str[4] = {
+            r_ins[0],
+            r_ins[1],
+            make_binding(2u, 0u, 2u * 768u * 2u, 4096u), /* gate: [2, 768] bf16 = 3072B */
+            r_ins[3]
+        };
+        DfmM4Cmd rcs = rc;
+        rcs.tg[0] = 32u;
+        rcs.args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, 2u * 768u * 2u);
+        M4RmsNormExParams rps = rp;
+        rps.gate_row_stride = 768u;
+        rps.gate_off = 256u;
+        memcpy(rcs.params, &rps, sizeof(rps));
+        plen = pack_plan(plan, sizeof(plan), &rcs, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, r_ins_str, 4u, r_outs, 1u, NULL, NULL, NULL) == DFM_M4_OK);
+
+        /* Reject gate_off + cols > gate_row_stride */
+        rps.gate_off = 257u;
+        memcpy(rcs.params, &rps, sizeof(rps));
+        plen = pack_plan(plan, sizeof(plan), &rcs, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, r_ins_str, 4u, r_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        /* Reject gate_row_stride == 0 with non-zero gate_off */
+        rps.gate_row_stride = 0u; rps.gate_off = 16u;
+        memcpy(rcs.params, &rps, sizeof(rps));
+        plen = pack_plan(plan, sizeof(plan), &rcs, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, r_ins_str, 4u, r_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        /* Reject buffer too small for rows * gate_row_stride * eb */
+        rps.gate_row_stride = 768u; rps.gate_off = 256u;
+        memcpy(rcs.params, &rps, sizeof(rps));
+        rcs.args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, 2048u);
+        plen = pack_plan(plan, sizeof(plan), &rcs, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, r_ins, 4u, r_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        /* Reject non-zero gate_row_stride when gate_act == 0 */
+        rps.gate_act = 0u; rps.flags &= ~32u;
+        memcpy(rcs.params, &rps, sizeof(rps));
+        rcs.args[2] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+        plen = pack_plan(plan, sizeof(plan), &rcs, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, r_ins, 4u, r_outs, 1u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
+
     printf("PASS: test_conv1d_and_rms_norm_ex_validation\n");
 }
 
@@ -4791,10 +4836,53 @@ static void test_gated_delta_validation(void) {
     CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 8u, outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     gp.flags &= ~8u;
 
-    gp.pad1 = 1u;
+    /* Reject strided offset/stride OOB and accept valid shared packed buffers for q/k/v and a/b */
+    gp.q_off = 1u; /* q_tok_stride == 0 with non-zero q_off must fail */
     memcpy(cmds[1].params, &gp, sizeof(gp));
     plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
     CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, 8u, outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    gp.q_off = 0u;
+
+    {
+        /* Packed q|k|v buffer ([1, 2, 576] bf16) and a|b buffer ([1, 2, 16] bf16) */
+        uint64_t qkv_b = 1u * 2u * 576u * 2u; /* 2304B: q[0..256), k[256..512), v[512..576) */
+        uint64_t proj_b = 1u * 2u * 16u * 2u; /* 64B: a[8..12), b[12..16) */
+        DfmM4BufBinding sins[8];
+        memcpy(sins, ins, sizeof(ins));
+        sins[0] = make_binding(0u, 0u, qkv_b, 4096u);
+        sins[1] = sins[0];
+        sins[2] = sins[0];
+        sins[3] = make_binding(3u, 0u, proj_b, 4096u);
+        sins[4] = sins[3];
+        DfmM4Cmd scmds[2] = { cmds[0], cmds[1] };
+        scmds[1].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, qkv_b);
+        scmds[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, qkv_b);
+        scmds[1].args[2] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, qkv_b);
+        scmds[1].args[3] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, proj_b);
+        scmds[1].args[4] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 3u, 0u, proj_b);
+        M4GatedDeltaParams sgp = gp;
+        sgp.q_tok_stride = 576u; sgp.q_off = 0u;
+        sgp.k_tok_stride = 576u; sgp.k_off = 256u;
+        sgp.v_tok_stride = 576u; sgp.v_off = 512u;
+        sgp.g_tok_stride = 16u;  sgp.g_off = 8u;
+        sgp.beta_tok_stride = 16u; sgp.beta_off = 12u;
+        memcpy(scmds[1].params, &sgp, sizeof(sgp));
+        plen = pack_plan(plan, sizeof(plan), scmds, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, sins, 8u, outs, 2u, NULL, &active, NULL) == DFM_M4_OK);
+
+        /* Reject v_off + hv*dv > v_tok_stride */
+        sgp.v_off = 513u;
+        memcpy(scmds[1].params, &sgp, sizeof(sgp));
+        plen = pack_plan(plan, sizeof(plan), scmds, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, sins, 8u, outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        sgp.v_off = 512u;
+
+        /* Reject undersized buffer for strided q */
+        memcpy(scmds[1].params, &sgp, sizeof(sgp));
+        scmds[1].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, qk_b);
+        plen = pack_plan(plan, sizeof(plan), scmds, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, sins, 8u, outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
 
     /* Fused T=1 gated_delta_step_norm bounds & state donation */
     {
@@ -4830,6 +4918,11 @@ static void test_gated_delta_validation(void) {
         plen = pack_plan(plan, sizeof(plan), gdn_cmds, gdn_ncmd, 0u, 0u);
         CHECK(validate_plan_no_jit(&ctx, plan, plen, gdn_ins, gdn_nin, gdn_outs, gdn_nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
         np.pad0 = 0u;
+        np.gate_tok_stride = 0u; np.gate_off = 4u; /* stride==0 with off!=0 must fail */
+        memcpy(gdn_cmds[1].params, &np, sizeof(np));
+        plen = pack_plan(plan, sizeof(plan), gdn_cmds, gdn_ncmd, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gdn_ins, gdn_nin, gdn_outs, gdn_nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        np.gate_off = 0u;
         memcpy(gdn_cmds[1].params, &np, sizeof(np));
         gdn_cmds[1].tg[0] = 128u; /* dv=64 requires tg=256 */
         plen = pack_plan(plan, sizeof(plan), gdn_cmds, gdn_ncmd, 0u, 0u);
@@ -6892,6 +6985,10 @@ static void test_gated_delta_tree_verify_and_commit_validation(void) {
         plen = pack_plan(plan, sizeof(plan), vcmds, 1u, 0u, 0u);
         CHECK(validate_plan_no_jit(&ctx, plan, plen, vins, nin, vouts, nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
         vp.hv = 4u; vp.flags |= 32u; memcpy(vcmds[0].params, &vp, sizeof(vp));
+        plen = pack_plan(plan, sizeof(plan), vcmds, 1u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, vins, nin, vouts, nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        /* Reject invalid strided q_off without q_tok_stride */
+        vp.flags &= ~32u; vp.q_off = 4u; memcpy(vcmds[0].params, &vp, sizeof(vp));
         plen = pack_plan(plan, sizeof(plan), vcmds, 1u, 0u, 0u);
         CHECK(validate_plan_no_jit(&ctx, plan, plen, vins, nin, vouts, nout, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     }
