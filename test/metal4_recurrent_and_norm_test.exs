@@ -444,6 +444,82 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
     end
 
     @tag :gpu
+    test "causal_depthwise_conv1d 2D (C, T) tiled prefill parity across T, K, dilation, silu, and dtypes" do
+      if metal4_enabled?() do
+        # Edge-case T sweep (T=1 decode, T<K, T==K, unroll tail, uneven 2D rem, long prefill)
+        # across K=2/4/8, dil=1/3, silu+round_conv on/off, and bf16/f16/f32.
+        cases = [
+          {1, 1, 32, 4, 1, {:bf, 16}, :silu, true, false},
+          {1, 2, 32, 4, 1, {:bf, 16}, :silu, true, true},
+          {1, 3, 32, 4, 1, {:bf, 16}, :silu, true, false},
+          {1, 4, 32, 4, 1, {:bf, 16}, :silu, false, true},
+          {1, 17, 64, 4, 1, {:bf, 16}, :silu, true, false},
+          {2, 67, 300, 4, 1, {:bf, 16}, :silu, true, true},
+          {1, 512, 32, 4, 1, {:bf, 16}, :silu, true, false},
+          {1, 2048, 32, 4, 1, {:bf, 16}, :silu, true, false},
+          {1, 2048, 32, 4, 1, {:bf, 16}, nil, false, false},
+          {1, 512, 32, 4, 3, {:bf, 16}, :silu, true, false},
+          {1, 2048, 32, 4, 1, {:f, 16}, :silu, true, false},
+          {1, 2048, 32, 4, 1, {:f, 32}, :silu, false, true},
+          {1, 512, 32, 2, 1, {:bf, 16}, :silu, true, false},
+          {1, 512, 32, 8, 1, {:f, 32}, :silu, false, false},
+          {1, 67, 32, 8, 2, {:f, 16}, nil, false, true}
+        ]
+
+        for {b, t_len, c_dim, ksz, dil, type, act, rc?, use_bias?} <- cases do
+          s_rows = (ksz - 1) * dil
+          seed = b * 10_000 + t_len * 13 + ksz * 7 + dil * 3
+          x_h = aperiodic_tensor({b, t_len, c_dim}, type, seed + 1, 1.4)
+          w_h = aperiodic_tensor({c_dim, ksz}, type, seed + 2, 0.45)
+          st_h = aperiodic_tensor({b, s_rows, c_dim}, type, seed + 3, 1.1)
+          bi_h = if use_bias?, do: aperiodic_tensor({c_dim}, type, seed + 4, 0.25), else: nil
+
+          fun =
+            if use_bias? do
+              fn a, w, s, bi ->
+                NN.causal_depthwise_conv1d(a, w, s,
+                  dilation: dil,
+                  activation: act,
+                  round_conv: rc?,
+                  bias: bi
+                )
+              end
+            else
+              fn a, w, s ->
+                NN.causal_depthwise_conv1d(a, w, s,
+                  dilation: dil,
+                  activation: act,
+                  round_conv: rc?
+                )
+              end
+            end
+
+          {ref_y, ref_st} =
+            if use_bias?, do: fun.(x_h, w_h, st_h, bi_h), else: fun.(x_h, w_h, st_h)
+
+          {y_g, st_g} =
+            if use_bias? do
+              c =
+                compile_m4(fun, [
+                  Nx.to_template(x_h),
+                  Nx.to_template(w_h),
+                  don_t(st_h),
+                  Nx.to_template(bi_h)
+                ])
+
+              c.(to_gpu(x_h), to_gpu(w_h), Nx.donatable(to_gpu(st_h)), to_gpu(bi_h))
+            else
+              c = compile_m4(fun, [Nx.to_template(x_h), Nx.to_template(w_h), don_t(st_h)])
+              c.(to_gpu(x_h), to_gpu(w_h), Nx.donatable(to_gpu(st_h)))
+            end
+
+          assert_allclose(y_g, ref_y, type)
+          assert max_abs_diff(st_g, ref_st) == 0.0
+        end
+      end
+    end
+
+    @tag :gpu
     test "rms_norm_ex matches BinaryBackend across grouped 8192/2048, gated 128, pre-add, and inplace" do
       if metal4_enabled?() do
         for type <- [{:bf, 16}, {:f, 16}, {:f, 32}] do

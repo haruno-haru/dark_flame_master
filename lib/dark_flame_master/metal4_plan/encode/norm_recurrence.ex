@@ -343,6 +343,14 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
             0::unsigned-little-32, u32!(s.state_rows)::unsigned-little-32, 0::unsigned-little-32,
             0::unsigned-little-32>>
 
+        gy =
+          if has_mask? or tree_verify? do
+            1
+          else
+            min_tile = max(32, s.state_rows)
+            max(1, div(t, min_tile))
+          end
+
         conv_cmd =
           pack_cmd(
             kid,
@@ -350,7 +358,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
             no_alias(),
             no_alias(),
             0,
-            {gx, 1, 1},
+            {gx, gy, 1},
             {256, 1, 1},
             args,
             params

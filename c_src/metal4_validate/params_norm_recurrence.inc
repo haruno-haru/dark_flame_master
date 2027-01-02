@@ -50,7 +50,8 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
         case M4_FAM_CAUSAL_DEPTHWISE_CONV1D: {
             M4Conv1dDwParams p;
             memcpy(&p, cmd->params, sizeof(p));
-            if (tg_total != 256u || p.b == 0u || p.t == 0u || p.c == 0u ||
+            if (cmd->tg[0] != 256u || cmd->tg[1] != 1u || cmd->tg[2] != 1u ||
+                p.b == 0u || p.t == 0u || p.c == 0u ||
                 (p.flags & ~0x3Fu) != 0u || p.pad1 != 0u) {
                 return DFM_M4_E_BOUNDS;
             }
@@ -72,7 +73,7 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
             if (!dfm_m4_mul_u64(p.b, p.c, &bc) || bc > UINT32_MAX) return DFM_M4_E_BOUNDS;
             uint64_t gx_need = dfm_m4_ceil_div_u64(bc, 256u);
             if (!dfm_m4_mul_u64(gx_need, 256u, &gx_tot) || gx_tot > UINT32_MAX ||
-                cmd->grid[0] != gx_need || cmd->grid[1] != 1u || cmd->grid[2] != 1u) {
+                cmd->grid[0] != gx_need || cmd->grid[1] == 0u || cmd->grid[2] != 1u) {
                 return DFM_M4_E_BOUNDS;
             }
 
@@ -84,7 +85,8 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
             }
 
             if (commit_path) {
-                if ((p.flags & ~32u) != 0u ||
+                if (cmd->grid[1] != 1u ||
+                    (p.flags & ~32u) != 0u ||
                     p.ksz != 0u || p.dil != 0u || p.out_tok_stride != 0u ||
                     p.state_rows == 0u || p.state_rows > 1024u ||
                     p.max_accept == 0u || p.max_accept > 32u) {
@@ -115,6 +117,15 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
             if (!dfm_m4_mul_u64((uint64_t)(p.ksz - 1u), p.dil, &exp_sr) ||
                 exp_sr != (uint64_t)p.state_rows) {
                 return DFM_M4_E_BOUNDS;
+            }
+            if (has_mask || tree_verify) {
+                if (cmd->grid[1] != 1u) return DFM_M4_E_BOUNDS;
+            } else {
+                if (cmd->grid[1] > p.t) return DFM_M4_E_BOUNDS;
+                if (cmd->grid[1] > 1u &&
+                    dfm_m4_ceil_div_u64(p.t, cmd->grid[1]) < (uint64_t)p.state_rows) {
+                    return DFM_M4_E_BOUNDS;
+                }
             }
             if (has_mask) {
                 /* Masked path performs O(T * state_rows) state shifts per thread; bound work. */

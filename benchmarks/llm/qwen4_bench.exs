@@ -1099,7 +1099,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
       indexer_block_topk: cfg.indexer_block_topk,
       indexer_budget: cfg.indexer_budget,
       num_experts_per_tok: cfg.num_experts_per_tok,
-      sparse?: false
+      sparse?: false,
+      last_token_only?: false
     ]
 
     {hc0, _sub0, _mhc0, moe0} = hd(engine.model.layers)

@@ -3182,7 +3182,7 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         }
         c->tg[0] = 256u;
         c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64((uint64_t)p.b * p.c, 256u);
-        c->grid[1] = 1u;
+        c->grid[1] = (mode == 0u && rng_u32(2u) == 0u) ? (1u + rng_u32(4u)) : 1u;
         memcpy(c->params, &p, sizeof(p));
     } else if (m->family == M4_FAM_RMS_NORM_EX) {
         M4RmsNormExParams p;
@@ -4246,6 +4246,64 @@ static void test_conv1d_and_rms_norm_ex_validation(void) {
     plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
     CHECK(validate_plan_no_jit(&ctx, plan, plen, c_ins, 5u, c_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
     cp.max_accept = 0u;
+
+    /* Masked path rejects 2D grid[1] > 1 and non-256 tg[0] */
+    cmds[1].grid[1] = 2u;
+    memcpy(cmds[1].params, &cp, sizeof(cp));
+    plen = pack_plan(plan, sizeof(plan), cmds, 2u, 0u, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, c_ins, 5u, c_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    cmds[1].grid[1] = 1u;
+
+    /* 1a) Unmasked 2D (C, T) tiled conv1d: accept grid[1] when ceil(T/grid[1]) >= state_rows */
+    {
+        DfmM4BufBinding u_ins[3] = {
+            make_binding(0u, 0u, 1u * 64u * 16u * 2u, 4096u), /* x: [1, 64, 16] bf16 = 2048B */
+            make_binding(1u, 0u, 16u * 4u * 2u, 4096u),       /* w: [16, 4] bf16 = 128B */
+            make_binding(2u, 0u, 1u * 3u * 16u * 2u, 4096u)   /* state: [1, 3, 16] bf16 = 96B */
+        };
+        DfmM4BufBinding u_outs[2] = {
+            make_binding(10u, 0u, 2048u, 4096u),
+            make_binding(11u, 0u, 96u, 4096u)
+        };
+        DfmM4Cmd ucmds[2];
+        ucmds[0] = make_copy_cmd(DFM_M4_SPACE_IN, 2u, 0u, DFM_M4_SPACE_OUT, 1u, 0u, 96u, 1);
+        memset(&ucmds[1], 0, sizeof(ucmds[1]));
+        ucmds[1].kernel_id = DFM_M4_K_CAUSAL_DEPTHWISE_CONV1D_BF16;
+        ucmds[1].kernel_inplace = 0xFFFFu;
+        ucmds[1].nargs = 6u; ucmds[1].params_len = sizeof(M4Conv1dDwParams);
+        ucmds[1].alias_a = 0xFFu; ucmds[1].alias_b = 0xFFu;
+        ucmds[1].grid[0] = 1u; ucmds[1].grid[1] = 2u; ucmds[1].grid[2] = 1u;
+        ucmds[1].tg[0] = 256u; ucmds[1].tg[1] = 1u; ucmds[1].tg[2] = 1u;
+        ucmds[1].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, 2048u);
+        ucmds[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, 128u);
+        ucmds[1].args[2] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+        ucmds[1].args[3] = make_arg(DFM_M4_SPACE_NULL, DFM_M4_ARG_READ, 0u, 0u, 0u);
+        ucmds[1].args[4] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 1u, 0u, 96u);
+        ucmds[1].args[5] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, 2048u);
+        M4Conv1dDwParams up;
+        memset(&up, 0, sizeof(up));
+        up.b = 1u; up.t = 64u; up.c = 16u; up.ksz = 4u; up.dil = 1u;
+        up.flags = 1u | 8u; /* silu + round_conv */
+        up.state_rows = 3u;
+        memcpy(ucmds[1].params, &up, sizeof(up));
+        plen = pack_plan(plan, sizeof(plan), ucmds, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, u_ins, 3u, u_outs, 2u, NULL, &active, NULL) == DFM_M4_OK);
+        CHECK(active == 2u);
+        /* Boundary: grid[1] = 22 -> ceil(64/22) = 3 >= 3 OK; grid[1] = 32 -> ceil(64/32) = 2 < 3 REJECT */
+        ucmds[1].grid[1] = 22u;
+        plen = pack_plan(plan, sizeof(plan), ucmds, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, u_ins, 3u, u_outs, 2u, NULL, NULL, NULL) == DFM_M4_OK);
+        ucmds[1].grid[1] = 32u;
+        plen = pack_plan(plan, sizeof(plan), ucmds, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, u_ins, 3u, u_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        /* Reject grid[1] > T and non-{256,1,1} tg shape */
+        ucmds[1].grid[1] = 65u;
+        plen = pack_plan(plan, sizeof(plan), ucmds, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, u_ins, 3u, u_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+        ucmds[1].grid[1] = 2u; ucmds[1].tg[0] = 128u; ucmds[1].tg[1] = 2u;
+        plen = pack_plan(plan, sizeof(plan), ucmds, 2u, 0u, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, u_ins, 3u, u_outs, 2u, NULL, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
 
     /* 1b) Conv1d bit 4 (tree_verify_readonly): state_rw strictly read-only in SPACE_IN */
     {

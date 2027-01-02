@@ -4,8 +4,49 @@
  * Causal Depthwise 1D Convolution with Rolling In-Place State
  * ========================================================================= */
 
+static __attribute__((always_inline)) inline float dfm_round_to_dtype_f32(float x, bfloat) {
+    uint u = as_type<uint>(x);
+    uint abs_u = u & 0x7FFFFFFFu;
+    uint rounded = (u + (0x7FFFu + ((u >> 16) & 1u))) & 0xFFFF0000u;
+    return as_type<float>((abs_u > 0x7F800000u) ? ((u | 0x00400000u) & 0xFFFF0000u) : rounded);
+}
+
+static __attribute__((always_inline)) inline float dfm_round_to_dtype_f32(float x, half) {
+    return float(half(x));
+}
+
+static __attribute__((always_inline)) inline float dfm_round_to_dtype_f32(float x, float) {
+    return x;
+}
+
 template <typename T>
-static void dfm_causal_depthwise_conv1d_impl(
+static __attribute__((always_inline)) inline T dfm_conv1d_epilogue(
+    float acc,
+    bool has_bias,
+    float b_val,
+    bool apply_silu,
+    bool round_conv
+) {
+    if (has_bias) acc += b_val;
+    if (apply_silu) {
+        float v = round_conv ? dfm_round_to_dtype_f32(acc, T(0)) : acc;
+        acc = v / (1.0f + exp(-v));
+    }
+    return T(acc);
+}
+
+static __attribute__((always_inline)) inline float dfm_conv1d_dot4(
+    float x0, float x1, float x2, float x3,
+    float w0, float w1, float w2, float w3
+) {
+    float acc = fma(x0, w0, 0.0f);
+    acc = fma(x1, w1, acc);
+    acc = fma(x2, w2, acc);
+    return fma(x3, w3, acc);
+}
+
+template <typename T>
+static __attribute__((always_inline)) void dfm_causal_depthwise_conv1d_impl(
     const device T *x,
     const device T *weight,
     const device T *bias,
@@ -13,16 +54,18 @@ static void dfm_causal_depthwise_conv1d_impl(
     device T *state_rw,
     device T *y,
     constant Conv1dDwParams &p,
-    uint gid
+    uint gid_x,
+    uint t_blk,
+    uint gy
 ) {
     ulong total_ch = ulong(p.b) * ulong(p.c);
-    if (ulong(gid) >= total_ch) return;
+    if (ulong(gid_x) >= total_ch) return;
 
-    uint b_idx = uint(ulong(gid) / ulong(p.c));
-    uint c_idx = uint(ulong(gid) - ulong(b_idx) * ulong(p.c));
+    uint C = p.c;
+    uint b_idx = (p.b == 1u) ? 0u : uint(ulong(gid_x) / ulong(C));
+    uint c_idx = (p.b == 1u) ? gid_x : uint(ulong(gid_x) - ulong(b_idx) * ulong(C));
 
     uint T_len = p.t;
-    uint C = p.c;
     uint K = p.ksz;
     uint dil = p.dil;
     uint S = p.state_rows;
@@ -37,8 +80,11 @@ static void dfm_causal_depthwise_conv1d_impl(
     bool tree_verify_readonly = (p.flags & 16u) != 0u;
     bool commit_path_only = (p.flags & 32u) != 0u;
 
-    ulong x_b_base = ulong(b_idx) * ulong(T_len) * ulong(x_stride) + ulong(x_off) + ulong(c_idx);
-    ulong st_b_base = ulong(b_idx) * ulong(S) * ulong(C) + ulong(c_idx);
+    ulong xs = ulong(x_stride);
+    ulong ys = ulong(out_stride);
+    ulong cs = ulong(C);
+    ulong x_b_base = ulong(b_idx) * ulong(T_len) * xs + ulong(x_off) + ulong(c_idx);
+    ulong st_b_base = ulong(b_idx) * ulong(S) * cs + ulong(c_idx);
 
     if (commit_path_only) {
         const device int *path_buf = reinterpret_cast<const device int *>(mask);
@@ -50,14 +96,163 @@ static void dfm_causal_depthwise_conv1d_impl(
             ulong src_pos = ulong(a) + ulong(s);
             T val;
             if (src_pos < ulong(S)) {
-                val = state_rw[st_b_base + src_pos * ulong(C)];
+                val = state_rw[st_b_base + src_pos * cs];
             } else {
                 uint pj = uint(src_pos - ulong(S));
                 int raw_idx = path_buf[1u + pj];
                 uint idx = uint(clamp(raw_idx, 0, int(T_len) - 1));
-                val = x[x_b_base + ulong(idx) * ulong(x_stride)];
+                val = x[x_b_base + ulong(idx) * xs];
             }
-            state_rw[st_b_base + ulong(s) * ulong(C)] = val;
+            state_rw[st_b_base + ulong(s) * cs] = val;
+        }
+        return;
+    }
+
+    ulong y_b_base = ulong(b_idx) * ulong(T_len) * ys + ulong(c_idx);
+    float b_val = has_bias ? float(bias[c_idx]) : 0.0f;
+
+    /* Unmasked K == 4 2D (C, T) tiled fast paths (register sliding window for dil == 1,
+     * unrolled 4-tap for dil > 1) return before touching w_reg[8]. */
+    if (!has_mask && !tree_verify_readonly && K == 4u) {
+        uint tau_start = 0u;
+        uint tau_end = T_len;
+        if (gy > 1u) {
+            uint base = T_len / gy;
+            uint rem = T_len - base * gy;
+            tau_start = t_blk * base + min(t_blk, rem);
+            tau_end = tau_start + base + ((t_blk < rem) ? 1u : 0u);
+        }
+
+        ulong w_base = ulong(c_idx) * 4ul;
+        float w0 = float(weight[w_base + 0ul]);
+        float w1 = float(weight[w_base + 1ul]);
+        float w2 = float(weight[w_base + 2ul]);
+        float w3 = float(weight[w_base + 3ul]);
+
+        if (dil == 1u) {
+            if (T_len == 1u) {
+                T s0 = state_rw[st_b_base];
+                T s1 = state_rw[st_b_base + cs];
+                T s2 = state_rw[st_b_base + 2ul * cs];
+                T x_cur = x[x_b_base];
+                float acc = dfm_conv1d_dot4(float(s0), float(s1), float(s2), float(x_cur), w0, w1, w2, w3);
+                y[y_b_base] = dfm_conv1d_epilogue<T>(acc, has_bias, b_val, apply_silu, round_conv);
+                state_rw[st_b_base] = s1;
+                state_rw[st_b_base + cs] = s2;
+                state_rw[st_b_base + 2ul * cs] = x_cur;
+                return;
+            }
+
+            float x0, x1, x2;
+            if (t_blk == 0u) {
+                x0 = float(state_rw[st_b_base]);
+                x1 = float(state_rw[st_b_base + cs]);
+                x2 = float(state_rw[st_b_base + 2ul * cs]);
+            } else {
+                ulong x_pre = x_b_base + ulong(tau_start - 3u) * xs;
+                x0 = float(x[x_pre]);
+                x1 = float(x[x_pre + xs]);
+                x2 = float(x[x_pre + 2ul * xs]);
+            }
+
+            ulong x_ptr = x_b_base + ulong(tau_start) * xs;
+            ulong y_ptr = y_b_base + ulong(tau_start) * ys;
+            uint tau = tau_start;
+            for (; tau + 3u < tau_end; tau += 4u) {
+                float x3 = float(x[x_ptr]);
+                float x4 = float(x[x_ptr + xs]);
+                float x5 = float(x[x_ptr + 2ul * xs]);
+                float x6 = float(x[x_ptr + 3ul * xs]);
+
+                y[y_ptr]            = dfm_conv1d_epilogue<T>(dfm_conv1d_dot4(x0, x1, x2, x3, w0, w1, w2, w3), has_bias, b_val, apply_silu, round_conv);
+                y[y_ptr + ys]       = dfm_conv1d_epilogue<T>(dfm_conv1d_dot4(x1, x2, x3, x4, w0, w1, w2, w3), has_bias, b_val, apply_silu, round_conv);
+                y[y_ptr + 2ul * ys] = dfm_conv1d_epilogue<T>(dfm_conv1d_dot4(x2, x3, x4, x5, w0, w1, w2, w3), has_bias, b_val, apply_silu, round_conv);
+                y[y_ptr + 3ul * ys] = dfm_conv1d_epilogue<T>(dfm_conv1d_dot4(x3, x4, x5, x6, w0, w1, w2, w3), has_bias, b_val, apply_silu, round_conv);
+
+                x0 = x4;
+                x1 = x5;
+                x2 = x6;
+                x_ptr += 4ul * xs;
+                y_ptr += 4ul * ys;
+            }
+            for (; tau < tau_end; tau++) {
+                float x3 = float(x[x_ptr]);
+                y[y_ptr] = dfm_conv1d_epilogue<T>(
+                    dfm_conv1d_dot4(x0, x1, x2, x3, w0, w1, w2, w3),
+                    has_bias, b_val, apply_silu, round_conv
+                );
+                x0 = x1;
+                x1 = x2;
+                x2 = x3;
+                x_ptr += xs;
+                y_ptr += ys;
+            }
+
+            if (t_blk == 0u) {
+                if (T_len >= 3u) {
+                    ulong x_tail = x_b_base + ulong(T_len - 3u) * xs;
+                    state_rw[st_b_base]            = x[x_tail];
+                    state_rw[st_b_base + cs]       = x[x_tail + xs];
+                    state_rw[st_b_base + 2ul * cs] = x[x_tail + 2ul * xs];
+                } else {
+                    /* T_len == 2 (T_len == 1 returned above) */
+                    state_rw[st_b_base]            = state_rw[st_b_base + 2ul * cs];
+                    state_rw[st_b_base + cs]       = x[x_b_base];
+                    state_rw[st_b_base + 2ul * cs] = x[x_b_base + xs];
+                }
+            }
+            return;
+        }
+
+        /* Dilated K == 4 unrolled path (e.g. PLE conv1d with dil == 3, S == 9). */
+        ulong d_xs = ulong(dil) * xs;
+        if (t_blk > 0u) {
+            ulong p0 = x_b_base + ulong(tau_start - S) * xs;
+            ulong y_ptr = y_b_base + ulong(tau_start) * ys;
+            for (uint tau = tau_start; tau < tau_end; tau++) {
+                float v0 = float(x[p0]);
+                float v1 = float(x[p0 + d_xs]);
+                float v2 = float(x[p0 + 2ul * d_xs]);
+                float v3 = float(x[p0 + 3ul * d_xs]);
+                y[y_ptr] = dfm_conv1d_epilogue<T>(dfm_conv1d_dot4(v0, v1, v2, v3, w0, w1, w2, w3), has_bias, b_val, apply_silu, round_conv);
+                p0 += xs;
+                y_ptr += ys;
+            }
+            return;
+        }
+
+        uint tau_split = min(tau_end, S);
+        for (uint tau = 0u; tau < tau_split; tau++) {
+            ulong pos0 = ulong(tau);
+            ulong pos1 = pos0 + ulong(dil);
+            ulong pos2 = pos1 + ulong(dil);
+            ulong pos3 = pos2 + ulong(dil);
+            float v0 = float(state_rw[st_b_base + pos0 * cs]);
+            float v1 = (pos1 < ulong(S)) ? float(state_rw[st_b_base + pos1 * cs])
+                                         : float(x[x_b_base + (pos1 - ulong(S)) * xs]);
+            float v2 = (pos2 < ulong(S)) ? float(state_rw[st_b_base + pos2 * cs])
+                                         : float(x[x_b_base + (pos2 - ulong(S)) * xs]);
+            float v3 = float(x[x_b_base + (pos3 - ulong(S)) * xs]);
+            y[y_b_base + pos0 * ys] = dfm_conv1d_epilogue<T>(dfm_conv1d_dot4(v0, v1, v2, v3, w0, w1, w2, w3), has_bias, b_val, apply_silu, round_conv);
+        }
+        if (tau_split < tau_end) {
+            ulong p0 = x_b_base + ulong(tau_split - S) * xs;
+            ulong y_ptr = y_b_base + ulong(tau_split) * ys;
+            for (uint tau = tau_split; tau < tau_end; tau++) {
+                float v0 = float(x[p0]);
+                float v1 = float(x[p0 + d_xs]);
+                float v2 = float(x[p0 + 2ul * d_xs]);
+                float v3 = float(x[p0 + 3ul * d_xs]);
+                y[y_ptr] = dfm_conv1d_epilogue<T>(dfm_conv1d_dot4(v0, v1, v2, v3, w0, w1, w2, w3), has_bias, b_val, apply_silu, round_conv);
+                p0 += xs;
+                y_ptr += ys;
+            }
+        }
+        for (uint s = 0u; s < S; s++) {
+            ulong src_pos = ulong(T_len) + ulong(s);
+            T val = (src_pos < ulong(S)) ? state_rw[st_b_base + src_pos * cs]
+                                         : x[x_b_base + (src_pos - ulong(S)) * xs];
+            state_rw[st_b_base + ulong(s) * cs] = val;
         }
         return;
     }
@@ -67,9 +262,56 @@ static void dfm_causal_depthwise_conv1d_impl(
     for (uint j = 0u; j < K; j++) {
         w_reg[j] = float(weight[w_base + ulong(j)]);
     }
-    float b_val = has_bias ? float(bias[c_idx]) : 0.0f;
 
-    ulong y_b_base = ulong(b_idx) * ulong(T_len) * ulong(out_stride) + ulong(c_idx);
+    if (!has_mask && !tree_verify_readonly) {
+        /* General unmasked K in {1, 2, 3, 5, 6, 7, 8} with 2D (C, T) tiling. */
+        uint tau_start = 0u;
+        uint tau_end = T_len;
+        if (gy > 1u) {
+            uint base = T_len / gy;
+            uint rem = T_len - base * gy;
+            tau_start = t_blk * base + min(t_blk, rem);
+            tau_end = tau_start + base + ((t_blk < rem) ? 1u : 0u);
+        }
+
+        if (t_blk > 0u) {
+            ulong d_xs = ulong(dil) * xs;
+            ulong p0 = x_b_base + ulong(tau_start - S) * xs;
+            ulong y_ptr = y_b_base + ulong(tau_start) * ys;
+            for (uint tau = tau_start; tau < tau_end; tau++) {
+                float acc = 0.0f;
+                ulong xp = p0;
+                for (uint j = 0u; j < K; j++) {
+                    acc = fma(float(x[xp]), w_reg[j], acc);
+                    xp += d_xs;
+                }
+                y[y_ptr] = dfm_conv1d_epilogue<T>(acc, has_bias, b_val, apply_silu, round_conv);
+                p0 += xs;
+                y_ptr += ys;
+            }
+            return;
+        }
+
+        for (uint tau = 0u; tau < tau_end; tau++) {
+            float acc = 0.0f;
+            for (uint j = 0u; j < K; j++) {
+                ulong pos = ulong(tau) + ulong(j) * ulong(dil);
+                float xv = (pos < ulong(S)) ? float(state_rw[st_b_base + pos * cs])
+                                            : float(x[x_b_base + (pos - ulong(S)) * xs]);
+                acc = fma(xv, w_reg[j], acc);
+            }
+            y[y_b_base + ulong(tau) * ys] = dfm_conv1d_epilogue<T>(acc, has_bias, b_val, apply_silu, round_conv);
+        }
+
+        /* Roll state_rw in-place: new_state[s] = full[T_len + s]. Since T_len >= 1, T_len + s > s strictly. */
+        for (uint s = 0u; s < S; s++) {
+            ulong src_pos = ulong(T_len) + ulong(s);
+            T val = (src_pos < ulong(S)) ? state_rw[st_b_base + src_pos * cs]
+                                         : x[x_b_base + (src_pos - ulong(S)) * xs];
+            state_rw[st_b_base + ulong(s) * cs] = val;
+        }
+        return;
+    }
 
     if (tree_verify_readonly) {
         const device int *parents = reinterpret_cast<const device int *>(mask);
@@ -91,56 +333,13 @@ static void dfm_causal_depthwise_conv1d_impl(
                 }
                 float xv = 0.0f;
                 if (cur >= 0) {
-                    xv = float(x[x_b_base + ulong(cur) * ulong(x_stride)]);
+                    xv = float(x[x_b_base + ulong(cur) * xs]);
                 } else if (rem >= 1u && rem <= S) {
-                    xv = float(state_rw[st_b_base + ulong(S - rem) * ulong(C)]);
+                    xv = float(state_rw[st_b_base + ulong(S - rem) * cs]);
                 }
                 acc = fma(xv, w_reg[j], acc);
             }
-            if (has_bias) acc += b_val;
-            if (apply_silu) {
-                float v = round_conv ? float(T(acc)) : acc;
-                acc = v / (1.0f + exp(-v));
-            }
-            y[y_b_base + ulong(tau) * ulong(out_stride)] = T(acc);
-        }
-        return;
-    }
-
-    if (!has_mask) {
-        /* Unmasked fast path: read immutable initial state_rw + x during tau loop, then roll state_rw. */
-        for (uint tau = 0u; tau < T_len; tau++) {
-            float acc = 0.0f;
-            for (uint j = 0u; j < K; j++) {
-                ulong pos = ulong(tau) + ulong(j) * ulong(dil);
-                float xv;
-                if (pos < ulong(S)) {
-                    xv = float(state_rw[st_b_base + pos * ulong(C)]);
-                } else {
-                    ulong xt = pos - ulong(S);
-                    xv = float(x[x_b_base + xt * ulong(x_stride)]);
-                }
-                acc = fma(xv, w_reg[j], acc);
-            }
-            if (has_bias) acc += b_val;
-            if (apply_silu) {
-                float v = round_conv ? float(T(acc)) : acc;
-                acc = v / (1.0f + exp(-v));
-            }
-            y[y_b_base + ulong(tau) * ulong(out_stride)] = T(acc);
-        }
-
-        /* Roll state_rw in-place: new_state[s] = full[T_len + s]. Since T_len >= 1, T_len + s > s strictly. */
-        for (uint s = 0u; s < S; s++) {
-            ulong src_pos = ulong(T_len) + ulong(s);
-            T val;
-            if (src_pos < ulong(S)) {
-                val = state_rw[st_b_base + src_pos * ulong(C)];
-            } else {
-                ulong xt = src_pos - ulong(S);
-                val = x[x_b_base + xt * ulong(x_stride)];
-            }
-            state_rw[st_b_base + ulong(s) * ulong(C)] = val;
+            y[y_b_base + ulong(tau) * ys] = dfm_conv1d_epilogue<T>(acc, has_bias, b_val, apply_silu, round_conv);
         }
         return;
     }
@@ -150,12 +349,12 @@ static void dfm_causal_depthwise_conv1d_impl(
     if (S <= 16u) {
         T ring[16];
         for (uint s = 0u; s < S; s++) {
-            ring[s] = state_rw[st_b_base + ulong(s) * ulong(C)];
+            ring[s] = state_rw[st_b_base + ulong(s) * cs];
         }
         uint head = 0u;
         for (uint tau = 0u; tau < T_len; tau++) {
             if (mask[mask_b_base + ulong(tau)] != uchar(0)) {
-                T x_cur = x[x_b_base + ulong(tau) * ulong(x_stride)];
+                T x_cur = x[x_b_base + ulong(tau) * xs];
                 float acc = 0.0f;
                 for (uint j = 0u; j + 1u < K; j++) {
                     uint ridx = head + j * dil;
@@ -163,52 +362,42 @@ static void dfm_causal_depthwise_conv1d_impl(
                     acc = fma(float(ring[ridx]), w_reg[j], acc);
                 }
                 acc = fma(float(x_cur), w_reg[K - 1u], acc);
-                if (has_bias) acc += b_val;
-                if (apply_silu) {
-                    float v = round_conv ? float(T(acc)) : acc;
-                    acc = v / (1.0f + exp(-v));
-                }
-                y[y_b_base + ulong(tau) * ulong(out_stride)] = T(acc);
+                y[y_b_base + ulong(tau) * ys] = dfm_conv1d_epilogue<T>(acc, has_bias, b_val, apply_silu, round_conv);
                 if (S > 0u) {
                     ring[head] = x_cur;
                     head = (head + 1u == S) ? 0u : (head + 1u);
                 }
             } else {
-                y[y_b_base + ulong(tau) * ulong(out_stride)] = T(0.0f);
+                y[y_b_base + ulong(tau) * ys] = T(0.0f);
             }
         }
         for (uint s = 0u; s < S; s++) {
             uint ridx = head + s;
             if (ridx >= S) ridx -= S;
-            state_rw[st_b_base + ulong(s) * ulong(C)] = ring[ridx];
+            state_rw[st_b_base + ulong(s) * cs] = ring[ridx];
         }
         return;
     }
 
     for (uint tau = 0u; tau < T_len; tau++) {
         if (mask[mask_b_base + ulong(tau)] != uchar(0)) {
-            T x_cur = x[x_b_base + ulong(tau) * ulong(x_stride)];
+            T x_cur = x[x_b_base + ulong(tau) * xs];
             float acc = 0.0f;
             for (uint j = 0u; j + 1u < K; j++) {
-                float xv = float(state_rw[st_b_base + ulong(j * dil) * ulong(C)]);
+                float xv = float(state_rw[st_b_base + ulong(j * dil) * cs]);
                 acc = fma(xv, w_reg[j], acc);
             }
             acc = fma(float(x_cur), w_reg[K - 1u], acc);
-            if (has_bias) acc += b_val;
-            if (apply_silu) {
-                float v = round_conv ? float(T(acc)) : acc;
-                acc = v / (1.0f + exp(-v));
-            }
-            y[y_b_base + ulong(tau) * ulong(out_stride)] = T(acc);
+            y[y_b_base + ulong(tau) * ys] = dfm_conv1d_epilogue<T>(acc, has_bias, b_val, apply_silu, round_conv);
             for (uint s = 0u; s + 1u < S; s++) {
-                state_rw[st_b_base + ulong(s) * ulong(C)] =
-                    state_rw[st_b_base + ulong(s + 1u) * ulong(C)];
+                state_rw[st_b_base + ulong(s) * cs] =
+                    state_rw[st_b_base + ulong(s + 1u) * cs];
             }
             if (S > 0u) {
-                state_rw[st_b_base + ulong(S - 1u) * ulong(C)] = x_cur;
+                state_rw[st_b_base + ulong(S - 1u) * cs] = x_cur;
             }
         } else {
-            y[y_b_base + ulong(tau) * ulong(out_stride)] = T(0.0f);
+            y[y_b_base + ulong(tau) * ys] = T(0.0f);
         }
     }
 }
@@ -222,9 +411,13 @@ kernel void dfm_m4_causal_depthwise_conv1d_##SFX(                               
     device T *state_rw [[buffer(4)]],                                                     \
     device T *y [[buffer(5)]],                                                            \
     constant Conv1dDwParams &p [[buffer(6)]],                                             \
-    uint gid [[thread_position_in_grid]]                                                  \
+    uint2 gid [[thread_position_in_grid]],                                                \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint2 num_tgs [[threadgroups_per_grid]]                                               \
 ) {                                                                                       \
-    dfm_causal_depthwise_conv1d_impl<T>(x, weight, bias, mask, state_rw, y, p, gid);      \
+    dfm_causal_depthwise_conv1d_impl<T>(                                                  \
+        x, weight, bias, mask, state_rw, y, p, gid.x, tgid.y, num_tgs.y                   \
+    );                                                                                    \
 }
 
 DEFINE_CAUSAL_DEPTHWISE_CONV1D(bf16, bfloat)
