@@ -1,11 +1,9 @@
 defmodule DarkFlameMaster.Metal4Plan.Inspect do
-  @moduledoc """
-  Checked binary parser and inspector for encoded `Metal4Plan` (ABI v2) binaries.
-
-  Validates the `DFM4` magic, ABI version, header bounds, and 504-byte
-  `DfmM4Cmd` command stride before extracting command metadata, kernel IDs,
-  and hazard-separated concurrent batches.
-  """
+  @moduledoc false
+  # Checked binary parser and inspector for encoded `Metal4Plan` (ABI v2) binaries.
+  # Validates the `DFM4` magic, ABI version, header bounds, and 504-byte
+  # `DfmM4Cmd` command stride before extracting command metadata, kernel IDs,
+  # and hazard-separated concurrent batches.
 
   import Bitwise
 

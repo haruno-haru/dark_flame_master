@@ -448,7 +448,7 @@ static inline void dfm_gpu_event_signal_internal(DfmGpuEvent *ev, uint64_t value
                &ev->soft_val, &cur, value, memory_order_acq_rel, memory_order_relaxed)) {
     }
     if (ev->m4_event != NULL) {
-        atomic_thread_fence(memory_order_release);
+        (void)atomic_fetch_or_explicit(&ev->soft_val, 0u, memory_order_release);
         dfm_m4_call_event_signal_host(ev->m4_event, value);
     }
     if (ev->sync_init) {
