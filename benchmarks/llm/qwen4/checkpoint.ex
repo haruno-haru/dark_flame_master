@@ -25,10 +25,18 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
     gpu_cache_limit = Keyword.get(opts, :gpu_cache_limit, 0)
     io_concurrency = Keyword.get(opts, :io_concurrency, 4)
     ple_mod = Keyword.fetch!(opts, :ple_mod)
+    expert_offload_mod = Keyword.get(opts, :expert_offload_mod)
 
     cfg = Layout.read_config!(model_dir)
     store = model_dir |> Safetensors.open!() |> normalize_store()
     ple_store = read_ple_store_manifest!(store.model_dir, cfg)
+
+    expert_offload_cfg =
+      if expert_offload_mod != nil do
+        expert_offload_mod.resolve_offload_opts!(opts, cfg.num_hidden_layers)
+      else
+        %{enabled?: false, layers: [], layer_cache_mib: %{}, cache_mib: 0}
+      end
 
     gpu_limit_opts = [
       device_id: device_id,
@@ -131,7 +139,16 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
                 layers =
                   run_parallel_load!(0..(cfg.num_hidden_layers - 1), io_concurrency, fn idx ->
                     layer_type = Enum.at(cfg.layer_types, idx)
-                    load_layer_gpu!(store, idx, layer_type, cfg, gpu_opts)
+
+                    load_layer_gpu!(
+                      store,
+                      idx,
+                      layer_type,
+                      cfg,
+                      gpu_opts,
+                      expert_offload_mod,
+                      expert_offload_cfg
+                    )
                   end)
 
                 {embed_qw, final_hc, lm_head_qw, ple_by_layer, layers}
@@ -192,6 +209,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
       ple: ple_by_layer,
       ple_offload: ple_offload?,
       ple_cache_mib: ple_cache_mib,
+      expert_offload: expert_offload_cfg.enabled?,
+      expert_offload_layers: expert_offload_cfg.layers,
+      expert_cache_mib: expert_offload_cfg.cache_mib,
       layers: layers,
       final_hc: final_hc,
       lm_head: lm_head_qw,
@@ -1114,7 +1134,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
     end
   end
 
-  defp load_dense_or_dequant_gpu!(store, prefix, cfg, gpu_opts) do
+  @doc false
+  def load_dense_or_dequant_gpu!(store, prefix, cfg, gpu_opts) do
     if Map.has_key?(store.entries, prefix <> ".scales") do
       qw = load_qw_gpu!(store, prefix, cfg, gpu_opts)
 
@@ -1384,14 +1405,48 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
     :ok
   end
 
-  defp load_layer_gpu!(store, idx, :linear_attention, cfg, gpu_opts) do
+  defp load_layer_moe_or_offload!(
+         store,
+         idx,
+         prefix,
+         cfg,
+         gpu_opts,
+         expert_offload_mod,
+         expert_offload_cfg
+       ) do
+    if expert_offload_cfg.enabled? and Map.has_key?(expert_offload_cfg.layer_cache_mib, idx) do
+      expert_offload_mod.load_layer_moe!(store, idx, prefix, cfg, gpu_opts, expert_offload_cfg)
+    else
+      load_moe_gpu!(store, prefix, cfg, gpu_opts)
+    end
+  end
+
+  defp load_layer_gpu!(
+         store,
+         idx,
+         :linear_attention,
+         cfg,
+         gpu_opts,
+         expert_offload_mod,
+         expert_offload_cfg
+       ) do
     p = "model.layers.#{idx}"
     lp = "#{p}.linear_attn"
 
     load_seq_with_rollback!([
       fn -> load_hc_gpu!(store, "#{p}.attn_hyper_connection", cfg, gpu_opts) end,
       fn -> load_hc_gpu!(store, "#{p}.mlp_hyper_connection", cfg, gpu_opts) end,
-      fn -> load_moe_gpu!(store, "#{p}.mlp", cfg, gpu_opts) end,
+      fn ->
+        load_layer_moe_or_offload!(
+          store,
+          idx,
+          "#{p}.mlp",
+          cfg,
+          gpu_opts,
+          expert_offload_mod,
+          expert_offload_cfg
+        )
+      end,
       fn -> load_proj_groups_gpu!(store, Layout.gdn_in_proj_groups(lp, cfg), cfg, gpu_opts) end,
       fn -> Safetensors.load_tensor_to_gpu!(store, "#{lp}.conv1d.weight", gpu_opts) end,
       fn -> Safetensors.load_tensor_to_gpu!(store, "#{lp}.A_log", gpu_opts) end,
@@ -1404,14 +1459,32 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
     end)
   end
 
-  defp load_layer_gpu!(store, idx, :full_attention, cfg, gpu_opts) do
+  defp load_layer_gpu!(
+         store,
+         idx,
+         :full_attention,
+         cfg,
+         gpu_opts,
+         expert_offload_mod,
+         expert_offload_cfg
+       ) do
     p = "model.layers.#{idx}"
     ap = "#{p}.self_attn"
 
     load_seq_with_rollback!([
       fn -> load_hc_gpu!(store, "#{p}.attn_hyper_connection", cfg, gpu_opts) end,
       fn -> load_hc_gpu!(store, "#{p}.mlp_hyper_connection", cfg, gpu_opts) end,
-      fn -> load_moe_gpu!(store, "#{p}.mlp", cfg, gpu_opts) end,
+      fn ->
+        load_layer_moe_or_offload!(
+          store,
+          idx,
+          "#{p}.mlp",
+          cfg,
+          gpu_opts,
+          expert_offload_mod,
+          expert_offload_cfg
+        )
+      end,
       fn -> load_proj_groups_gpu!(store, Layout.qsa_in_proj_groups(ap, cfg), cfg, gpu_opts) end,
       fn -> load_norm_gpu!(store, "#{ap}.q_norm.weight", gpu_opts) end,
       fn -> load_norm_gpu!(store, "#{ap}.k_norm.weight", gpu_opts) end,

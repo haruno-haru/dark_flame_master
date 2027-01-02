@@ -2,6 +2,7 @@ for {mod, rel} <- [
       {DarkFlameMaster.Benchmarks.LLM.Qwen4.Layout, "qwen4/layout.ex"},
       {DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint, "qwen4/checkpoint.ex"},
       {DarkFlameMaster.Benchmarks.LLM.Qwen4.PLE, "qwen4/ple.ex"},
+      {DarkFlameMaster.Benchmarks.LLM.Qwen4.ExpertOffload, "qwen4/expert_offload.ex"},
       {DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule, "qwen4/schedule.ex"},
       {DarkFlameMaster.Benchmarks.LLM.Qwen4.SpeculativeTarget, "qwen4/speculative_target.ex"}
     ] do
@@ -41,6 +42,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
   alias DarkFlameMaster.Benchmarks.LLM.Qwen4.{
     Checkpoint,
+    ExpertOffload,
     Layout,
     PLE,
     Schedule,
@@ -89,8 +91,14 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   Streams the entire 40-layer `Qwen4-35B-A3B-4bit-text` checkpoint directly from safetensors
   shards into exact page-aligned `DFM_ALLOC_PERSISTENT_WEIGHT` GPU buffers.
   """
-  def load_model!(model_dir, opts \\ []),
-    do: Checkpoint.load_model!(model_dir, Keyword.put_new(opts, :ple_mod, PLE))
+  def load_model!(model_dir, opts \\ []) do
+    opts =
+      opts
+      |> Keyword.put_new(:ple_mod, PLE)
+      |> Keyword.put_new(:expert_offload_mod, ExpertOffload)
+
+    Checkpoint.load_model!(model_dir, opts)
+  end
 
   @doc false
   defdelegate read_ple_store_manifest!(model_dir, cfg), to: Checkpoint
@@ -154,10 +162,16 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
   defdelegate resolve_ple_offload_opts!(offload, cache_mib), to: PLE
 
   @doc """
-  Closes any storage-backed PLE `TieredTable` handles held by `model`.
+  Returns aggregated `TieredTable.stats/1` across all offloaded MoE layers in `model`.
+  """
+  defdelegate expert_offload_stats(model), to: ExpertOffload, as: :tiered_stats
+
+  @doc """
+  Closes any storage-backed PLE and MoE `TieredTable` handles held by `model`.
   """
   def close_model(model) when is_map(model) do
     PLE.close_entries(Map.get(model, :ple, %{}))
+    ExpertOffload.close_model(model)
   end
 
   @doc false
@@ -295,6 +309,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       first4_block: &first4_block/6,
       first4_block_from_emb: &first4_block_from_emb/6,
       regular4_block: &regular4_block/5,
+      hc_combine: &profile_hc_call/3,
+      hc_inject: &profile_hc_inject/4,
+      gdn_sublayer: &profile_gdn_call/5,
+      qsa_sublayer: &profile_qsa_call/8,
       final_mixer_argmax: &final_mixer_argmax/4,
       final_mixer_decode_argmax: &final_mixer_decode_argmax/4,
       final_mixer_logits: &final_mixer_logits/4,
@@ -2001,68 +2019,88 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     h0 = pf.embed_fn.(ids_gpu, engine.model.embed)
 
-    {h_final, new_layers_rev, new_ple, new_ple_hist_cpu} =
-      Enum.zip([0..last_idx, engine.model.layers, caches.layers])
-      |> Enum.reduce(
-        {h0, [], caches.ple, Map.get(caches, :ple_hist_cpu, %{})},
-        fn {idx, lw, lstate}, {h, acc, ple_acc, ple_hist_acc} ->
-          {h, ple_acc, ple_hist_acc, _} =
-            PLE.apply_step(
-              h,
-              idx,
-              cfg,
-              engine.model.ple,
-              pf.ple_fns,
-              prompt_ids,
-              ids_gpu,
-              ple_acc,
-              ple_hist_acc
-            )
+    {h_final, updated_caches} =
+      if ExpertOffload.any_offloaded?(engine.model) do
+        case ExpertOffload.run_prefill_layers(engine, pf, h0, prompt_ids, ids_gpu, pos_gpu, caches) do
+          {:ok, hf, c_next} ->
+            {hf, Map.merge(c_next, %{pos: pos_offset + seq, max_seq: engine.max_seq})}
 
-          prune_this_layer? = pf.prune_last? and idx == last_idx
-
-          case lstate do
-            {:linear, cs, rs} ->
-              {h_n, cs_n, rs_n} =
-                if prune_this_layer? do
-                  pf.last_dn_fn.(h, Nx.donatable(cs), Nx.donatable(rs), lw)
-                else
-                  dn_fn = elem(pf.layer_fns, idx)
-                  dn_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
-                end
-
-              {h_n, [{:linear, cs_n, rs_n} | acc], ple_acc, ple_hist_acc}
-
-            {:attn, kc, vc, rk, bk} ->
-              {h_n, kc_n, vc_n, rk_n, bk_n} =
-                if prune_this_layer? do
-                  pf.last_qsa_fn.(
-                    h,
-                    Nx.donatable(kc),
-                    Nx.donatable(vc),
-                    Nx.donatable(rk),
-                    Nx.donatable(bk),
-                    pos_gpu,
-                    lw
-                  )
-                else
-                  qsa_fn = elem(pf.layer_fns, idx)
-
-                  qsa_fn.(
-                    Nx.donatable(h),
-                    Nx.donatable(kc),
-                    Nx.donatable(vc),
-                    Nx.donatable(rk),
-                    Nx.donatable(bk),
-                    pos_gpu,
-                    lw
-                  )
-                end
-
-              {h_n, [{:attn, kc_n, vc_n, rk_n, bk_n} | acc], ple_acc, ple_hist_acc}
-          end
+          {:error, reason} ->
+            raise RuntimeError, "Qwen4 offloaded prefill storage I/O failed: #{inspect(reason)}"
         end
-      )
+      else
+        {hf, new_layers_rev, new_ple, new_ple_hist_cpu} =
+          Enum.zip([0..last_idx, engine.model.layers, caches.layers])
+          |> Enum.reduce(
+            {h0, [], caches.ple, Map.get(caches, :ple_hist_cpu, %{})},
+            fn {idx, lw, lstate}, {h, acc, ple_acc, ple_hist_acc} ->
+              {h, ple_acc, ple_hist_acc, _} =
+                PLE.apply_step(
+                  h,
+                  idx,
+                  cfg,
+                  engine.model.ple,
+                  pf.ple_fns,
+                  prompt_ids,
+                  ids_gpu,
+                  ple_acc,
+                  ple_hist_acc
+                )
+
+              prune_this_layer? = pf.prune_last? and idx == last_idx
+
+              case lstate do
+                {:linear, cs, rs} ->
+                  {h_n, cs_n, rs_n} =
+                    if prune_this_layer? do
+                      pf.last_dn_fn.(h, Nx.donatable(cs), Nx.donatable(rs), lw)
+                    else
+                      dn_fn = elem(pf.layer_fns, idx)
+                      dn_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
+                    end
+
+                  {h_n, [{:linear, cs_n, rs_n} | acc], ple_acc, ple_hist_acc}
+
+                {:attn, kc, vc, rk, bk} ->
+                  {h_n, kc_n, vc_n, rk_n, bk_n} =
+                    if prune_this_layer? do
+                      pf.last_qsa_fn.(
+                        h,
+                        Nx.donatable(kc),
+                        Nx.donatable(vc),
+                        Nx.donatable(rk),
+                        Nx.donatable(bk),
+                        pos_gpu,
+                        lw
+                      )
+                    else
+                      qsa_fn = elem(pf.layer_fns, idx)
+
+                      qsa_fn.(
+                        Nx.donatable(h),
+                        Nx.donatable(kc),
+                        Nx.donatable(vc),
+                        Nx.donatable(rk),
+                        Nx.donatable(bk),
+                        pos_gpu,
+                        lw
+                      )
+                    end
+
+                  {h_n, [{:attn, kc_n, vc_n, rk_n, bk_n} | acc], ple_acc, ple_hist_acc}
+              end
+            end
+          )
+
+        {hf,
+         %{
+           layers: Enum.reverse(new_layers_rev),
+           ple: new_ple,
+           ple_hist_cpu: new_ple_hist_cpu,
+           pos: pos_offset + seq,
+           max_seq: engine.max_seq
+         }}
+      end
 
     tok =
       if skip_lm_head?,
@@ -2071,14 +2109,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     if sync?, do: :ok = GPU.sync()
 
-    {tok,
-     %{
-       layers: Enum.reverse(new_layers_rev),
-       ple: new_ple,
-       ple_hist_cpu: new_ple_hist_cpu,
-       pos: pos_offset + seq,
-       max_seq: engine.max_seq
-     }, engine}
+    {tok, updated_caches, engine}
   end
 
   @doc """
@@ -2114,87 +2145,109 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     :ok = GPU.sync()
     embed_probe = probe_last_slice(h0, cfg.hidden_size)
 
-    {h_final, _layers_rev, _ple, _ple_hist_cpu, probes} =
-      Enum.zip([0..last_idx, engine.model.layers, caches.layers])
-      |> Enum.reduce(
-        {h0, [], caches.ple, Map.get(caches, :ple_hist_cpu, %{}), %{"embed" => embed_probe}},
-        fn {idx, lw, lstate}, {h, acc, ple_acc, ple_hist_acc, p_acc} ->
-          {h, ple_acc, ple_hist_acc, ran_ple?} =
-            PLE.apply_step(
-              h,
-              idx,
-              cfg,
-              engine.model.ple,
-              pf.ple_fns,
-              prompt_ids,
-              ids_gpu,
-              ple_acc,
-              ple_hist_acc
-            )
+    {h_final, probes} =
+      if ExpertOffload.any_offloaded?(engine.model) do
+        case ExpertOffload.run_probe_layers(
+               engine,
+               pf,
+               h0,
+               prompt_ids,
+               ids_gpu,
+               pos_gpu,
+               caches,
+               &probe_last_slice/2
+             ) do
+          {:ok, hf, _layers, _ple, _ple_hist, _slots, layer_probes} ->
+            {hf, Map.put(layer_probes, "embed", embed_probe)}
 
-          p_acc =
-            if ran_ple? do
-              :ok = GPU.sync()
-              Map.put(p_acc, "after_ple", probe_last_slice(h, cfg.hc_dim))
-            else
-              p_acc
-            end
-
-          prune_this_layer? = pf.prune_last? and idx == last_idx
-
-          {h_n, st_n} =
-            case lstate do
-              {:linear, cs, rs} ->
-                {hn, csn, rsn} =
-                  if prune_this_layer? do
-                    pf.last_dn_fn.(h, Nx.donatable(cs), Nx.donatable(rs), lw)
-                  else
-                    dn_fn = elem(pf.layer_fns, idx)
-                    dn_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
-                  end
-
-                {hn, {:linear, csn, rsn}}
-
-              {:attn, kc, vc, rk, bk} ->
-                {hn, kcn, vcn, rkn, bkn} =
-                  if prune_this_layer? do
-                    pf.last_qsa_fn.(
-                      h,
-                      Nx.donatable(kc),
-                      Nx.donatable(vc),
-                      Nx.donatable(rk),
-                      Nx.donatable(bk),
-                      pos_gpu,
-                      lw
-                    )
-                  else
-                    qsa_fn = elem(pf.layer_fns, idx)
-
-                    qsa_fn.(
-                      Nx.donatable(h),
-                      Nx.donatable(kc),
-                      Nx.donatable(vc),
-                      Nx.donatable(rk),
-                      Nx.donatable(bk),
-                      pos_gpu,
-                      lw
-                    )
-                  end
-
-                {hn, {:attn, kcn, vcn, rkn, bkn}}
-            end
-
-          p_acc =
-            if idx in [0, 1, 2, 3, last_idx] do
-              :ok = GPU.sync()
-              Map.put(p_acc, "layer_#{idx}", probe_last_slice(h_n, cfg.hc_dim))
-            else
-              p_acc
-            end
-
-          {h_n, [st_n | acc], ple_acc, ple_hist_acc, p_acc}
+          {:error, reason} ->
+            raise RuntimeError, "Qwen4 offloaded probe storage I/O failed: #{inspect(reason)}"
         end
-      )
+      else
+        {hf, _layers_rev, _ple, _ple_hist_cpu, p_map} =
+          Enum.zip([0..last_idx, engine.model.layers, caches.layers])
+          |> Enum.reduce(
+            {h0, [], caches.ple, Map.get(caches, :ple_hist_cpu, %{}), %{"embed" => embed_probe}},
+            fn {idx, lw, lstate}, {h, acc, ple_acc, ple_hist_acc, p_acc} ->
+              {h, ple_acc, ple_hist_acc, ran_ple?} =
+                PLE.apply_step(
+                  h,
+                  idx,
+                  cfg,
+                  engine.model.ple,
+                  pf.ple_fns,
+                  prompt_ids,
+                  ids_gpu,
+                  ple_acc,
+                  ple_hist_acc
+                )
+
+              p_acc =
+                if ran_ple? do
+                  :ok = GPU.sync()
+                  Map.put(p_acc, "after_ple", probe_last_slice(h, cfg.hc_dim))
+                else
+                  p_acc
+                end
+
+              prune_this_layer? = pf.prune_last? and idx == last_idx
+
+              {h_n, st_n} =
+                case lstate do
+                  {:linear, cs, rs} ->
+                    {hn, csn, rsn} =
+                      if prune_this_layer? do
+                        pf.last_dn_fn.(h, Nx.donatable(cs), Nx.donatable(rs), lw)
+                      else
+                        dn_fn = elem(pf.layer_fns, idx)
+                        dn_fn.(Nx.donatable(h), Nx.donatable(cs), Nx.donatable(rs), lw)
+                      end
+
+                    {hn, {:linear, csn, rsn}}
+
+                  {:attn, kc, vc, rk, bk} ->
+                    {hn, kcn, vcn, rkn, bkn} =
+                      if prune_this_layer? do
+                        pf.last_qsa_fn.(
+                          h,
+                          Nx.donatable(kc),
+                          Nx.donatable(vc),
+                          Nx.donatable(rk),
+                          Nx.donatable(bk),
+                          pos_gpu,
+                          lw
+                        )
+                      else
+                        qsa_fn = elem(pf.layer_fns, idx)
+
+                        qsa_fn.(
+                          Nx.donatable(h),
+                          Nx.donatable(kc),
+                          Nx.donatable(vc),
+                          Nx.donatable(rk),
+                          Nx.donatable(bk),
+                          pos_gpu,
+                          lw
+                        )
+                      end
+
+                    {hn, {:attn, kcn, vcn, rkn, bkn}}
+                end
+
+              p_acc =
+                if idx in [0, 1, 2, 3, last_idx] do
+                  :ok = GPU.sync()
+                  Map.put(p_acc, "layer_#{idx}", probe_last_slice(h_n, cfg.hc_dim))
+                else
+                  p_acc
+                end
+
+              {h_n, [st_n | acc], ple_acc, ple_hist_acc, p_acc}
+            end
+          )
+
+        {hf, p_map}
+      end
 
     {mixed_final, logits} = pf.logits_fn.(h_final, engine.model.final_hc, engine.model.lm_head)
     :ok = GPU.sync()
@@ -2437,10 +2490,29 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
         ids_host
       end
 
-    if engine.block_layers == 4 do
-      Schedule.do_run_decode_block4(engine, h0, ids_gpu, pos_gpu, sparse?, caches, ids_host)
-    else
-      Schedule.run_decode_1layer(engine, h0, ids_gpu, pos_gpu, sparse?, caches, ids_host)
+    cond do
+      ExpertOffload.any_offloaded?(engine.model) ->
+        case ExpertOffload.run_decode_layers(
+               engine,
+               h0,
+               ids_gpu,
+               pos_gpu,
+               sparse?,
+               caches,
+               ids_host
+             ) do
+          {:ok, h_final, new_caches} ->
+            {h_final, new_caches}
+
+          {:error, reason} ->
+            raise RuntimeError, "Qwen4 offloaded decode storage I/O failed: #{inspect(reason)}"
+        end
+
+      engine.block_layers == 4 ->
+        Schedule.do_run_decode_block4(engine, h0, ids_gpu, pos_gpu, sparse?, caches, ids_host)
+
+      true ->
+        Schedule.run_decode_1layer(engine, h0, ids_gpu, pos_gpu, sparse?, caches, ids_host)
     end
   end
 
@@ -2511,6 +2583,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     unless speculative_mode in [:none, :prompt_lookup, :tree_lookup, :draft_ahead] do
       raise ArgumentError,
             "invalid :speculative_mode #{inspect(speculative_mode)}; expected :none, :prompt_lookup, :tree_lookup, or :draft_ahead"
+    end
+
+    if speculative_mode != :none and ExpertOffload.any_offloaded?(engine.model) do
+      raise ArgumentError,
+            "speculative_mode #{inspect(speculative_mode)} is not supported with :expert_offload enabled"
     end
 
     unless is_integer(draft_len) and draft_len >= 1 and draft_len <= 15 do

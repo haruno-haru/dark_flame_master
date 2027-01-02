@@ -12,7 +12,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
   alias DarkFlameMaster.{Donation, Dynamic, GPU, Metal4Plan}
   alias DarkFlameMaster.GPU.BufferChecks
   alias DarkFlameMaster.Metal4Plan.Inspect, as: PlanInspect
-  alias DarkFlameMaster.Benchmarks.LLM.Qwen4.{Layout, PLE}
+  alias DarkFlameMaster.Benchmarks.LLM.Qwen4.{ExpertOffload, Layout, PLE}
 
   ## Signature Grouping Helpers
 
@@ -61,7 +61,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
       case {chunk, types, ple_ids} do
         {[{_, _, w0}, {_, _, w1}, {_, _, w2}, {_, _, w3}],
          [:linear_attention, :linear_attention, :linear_attention, :full_attention], []} ->
-          if homogeneous_linear_triple?(w0, w1, w2) do
+          if homogeneous_linear_triple?(w0, w1, w2) and not any_offloaded_chunk?(chunk) do
             {:regular4, {w0, w1, w2, w3}}
           else
             {:per_layer, Enum.map(chunk, fn {idx, _lt, lw} -> {idx, lw} end)}
@@ -69,7 +69,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
 
         {[{_, _, w0}, {i1, _, w1}, {_, _, w2}, {_, _, w3}],
          [:linear_attention, :linear_attention, :linear_attention, :full_attention], [i1]} ->
-          if homogeneous_linear_triple?(w0, w1, w2) do
+          if homogeneous_linear_triple?(w0, w1, w2) and not any_offloaded_chunk?(chunk) do
             {:ple1_4, i1, {w0, Map.fetch!(ple_map, i1).weights, w1, w2, w3}}
           else
             {:per_layer, Enum.map(chunk, fn {idx, _lt, lw} -> {idx, lw} end)}
@@ -79,6 +79,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
           {:per_layer, Enum.map(chunk, fn {idx, _lt, lw} -> {idx, lw} end)}
       end
     end)
+  end
+
+  defp any_offloaded_chunk?(chunk) do
+    Enum.any?(chunk, fn {_idx, _lt, lw} -> ExpertOffload.offloaded_layer?(lw) end)
   end
 
   defp homogeneous_linear_triple?(w0, w1, w2) do
@@ -164,33 +168,40 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
 
     ple_dec_fn = Map.get(ple_dec_fns, 1) || ple_dec_fns |> Map.values() |> List.first()
 
+    has_expert_offload? = ExpertOffload.any_offloaded?(model)
+    expert_offload = ExpertOffload.compile_decode(model, max_seq, compile_opts, compile_sparse?, kernels)
+
     layer_entries = layer_signatures(model)
 
     {dec_dense_by_layer, first_dense, _dense_by_sig} =
-      compile_unique_layer_fns(layer_entries, fn
-        _idx, :linear_attention, lw ->
-          w_tmpl = Nx.to_template(lw)
+      if has_expert_offload? do
+        {nil, %{}, %{}}
+      else
+        compile_unique_layer_fns(layer_entries, fn
+          _idx, :linear_attention, lw ->
+            w_tmpl = Nx.to_template(lw)
 
-          DarkFlameMaster.compile(
-            fn h, cs, rs, w -> kernels.deltanet_layer.(h, cs, rs, w, b_opts) end,
-            [h1_tmpl, st.gdn_conv, st.gdn_rec, w_tmpl],
-            compile_opts
-          )
+            DarkFlameMaster.compile(
+              fn h, cs, rs, w -> kernels.deltanet_layer.(h, cs, rs, w, b_opts) end,
+              [h1_tmpl, st.gdn_conv, st.gdn_rec, w_tmpl],
+              compile_opts
+            )
 
-        _idx, :full_attention, lw ->
-          w_tmpl = Nx.to_template(lw)
+          _idx, :full_attention, lw ->
+            w_tmpl = Nx.to_template(lw)
 
-          DarkFlameMaster.compile(
-            fn h, kc, vc, rk, bk, pos, w ->
-              kernels.qsa_layer.(h, kc, vc, rk, bk, pos, w, dense_opts)
-            end,
-            [h1_tmpl, st.qsa_kv, st.qsa_kv, st.idx_k, st.idx_k, pos_tmpl, w_tmpl],
-            compile_opts
-          )
-      end)
+            DarkFlameMaster.compile(
+              fn h, kc, vc, rk, bk, pos, w ->
+                kernels.qsa_layer.(h, kc, vc, rk, bk, pos, w, dense_opts)
+              end,
+              [h1_tmpl, st.qsa_kv, st.qsa_kv, st.idx_k, st.idx_k, pos_tmpl, w_tmpl],
+              compile_opts
+            )
+        end)
+      end
 
     {dec_sparse_by_layer, qsa_dec_sparse_fn} =
-      if compile_sparse? do
+      if compile_sparse? and not has_expert_offload? do
         {sparse_by_layer, first_sparse, _} =
           compile_unique_layer_fns(layer_entries, fn
             idx, :linear_attention, _lw ->
@@ -220,7 +231,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
 
     {ple1_block4_dense_fns, regular4_dense_fn, regular4_dense_by_chunk, ple1_block4_sparse_fns,
      regular4_sparse_fn, regular4_sparse_by_chunk} =
-      if block_layers == 4 do
+      if block_layers == 4 and not has_expert_offload? do
         compile_block4_fns(
           model,
           block4_schedule,
@@ -273,6 +284,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
       first4_sparse_fn: Map.get(ple1_block4_sparse_fns, 1),
       regular4_sparse_fn: regular4_sparse_fn,
       regular4_sparse_by_chunk: regular4_sparse_by_chunk,
+      expert_offload: expert_offload,
       lm_dec_fn: lm_dec_fn,
       prefill_cache: %{},
       spec_cache: %{}
@@ -518,35 +530,56 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
 
         ple_fn = Map.get(ple_fns, 1) || ple_fns |> Map.values() |> List.first()
 
+        has_expert_offload? = ExpertOffload.any_offloaded?(engine.model)
+
+        expert_offload_pf =
+          ExpertOffload.compile_prefill(
+            engine.model,
+            engine.max_seq,
+            seq,
+            sparse?,
+            prune_last?,
+            Map.get(engine, :expert_offload),
+            compile_opts,
+            kernels
+          )
+
         layer_entries = layer_signatures(engine.model)
 
         {pf_by_layer, first_pf, _} =
-          compile_unique_layer_fns(layer_entries, fn
-            _idx, :linear_attention, lw ->
-              w_tmpl = Nx.to_template(lw)
+          if has_expert_offload? do
+            {nil, %{}, %{}}
+          else
+            compile_unique_layer_fns(layer_entries, fn
+              _idx, :linear_attention, lw ->
+                w_tmpl = Nx.to_template(lw)
 
-              DarkFlameMaster.compile(
-                fn h, cs, rs, w -> kernels.deltanet_layer.(h, cs, rs, w, b_opts) end,
-                [h_tmpl, st.gdn_conv, st.gdn_rec, w_tmpl],
-                compile_opts
-              )
+                DarkFlameMaster.compile(
+                  fn h, cs, rs, w -> kernels.deltanet_layer.(h, cs, rs, w, b_opts) end,
+                  [h_tmpl, st.gdn_conv, st.gdn_rec, w_tmpl],
+                  compile_opts
+                )
 
-            _idx, :full_attention, lw ->
-              w_tmpl = Nx.to_template(lw)
+              _idx, :full_attention, lw ->
+                w_tmpl = Nx.to_template(lw)
 
-              DarkFlameMaster.compile(
-                fn h, kc, vc, rk, bk, pos, w ->
-                  kernels.qsa_layer.(h, kc, vc, rk, bk, pos, w, qsa_opts)
-                end,
-                [h_tmpl, st.qsa_kv, st.qsa_kv, st.idx_k, st.idx_k, pos_tmpl, w_tmpl],
-                compile_opts
-              )
-          end)
+                DarkFlameMaster.compile(
+                  fn h, kc, vc, rk, bk, pos, w ->
+                    kernels.qsa_layer.(h, kc, vc, rk, bk, pos, w, qsa_opts)
+                  end,
+                  [h_tmpl, st.qsa_kv, st.qsa_kv, st.idx_k, st.idx_k, pos_tmpl, w_tmpl],
+                  compile_opts
+                )
+            end)
+          end
 
-        last_w_tmpl = Nx.to_template(Enum.at(engine.model.layers, last_idx))
+        last_w_tmpl =
+          if has_expert_offload?,
+            do: nil,
+            else: Nx.to_template(Enum.at(engine.model.layers, last_idx))
 
         last_dn_fn =
-          if prune_last? and last_layer_type == :linear_attention do
+          if not has_expert_offload? and prune_last? and last_layer_type == :linear_attention do
             DarkFlameMaster.compile(
               fn h, cs, rs, w -> kernels.deltanet_layer_last.(h, cs, rs, w, last_dn_opts) end,
               [h_ro_tmpl, st.gdn_conv, st.gdn_rec, last_w_tmpl],
@@ -555,7 +588,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
           end
 
         last_qsa_fn =
-          if prune_last? and last_layer_type == :full_attention do
+          if not has_expert_offload? and prune_last? and last_layer_type == :full_attention do
             DarkFlameMaster.compile(
               fn h, kc, vc, rk, bk, pos, w ->
                 kernels.qsa_layer_last.(h, kc, vc, rk, bk, pos, w, last_qsa_opts)
@@ -590,6 +623,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
           layer_fns: pf_by_layer,
           last_dn_fn: last_dn_fn,
           last_qsa_fn: last_qsa_fn,
+          expert_offload: expert_offload_pf,
           prune_last?: prune_last?,
           lm_fn: lm_fn,
           logits_fn: logits_fn
@@ -1099,12 +1133,28 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
 
   @doc false
   def validate_decode_templates!(engine, caches, sparse?) do
-    if engine.block_layers == 4 do
-      f4_map = if sparse?, do: engine.ple1_block4_sparse_fns, else: engine.ple1_block4_dense_fns
-      state_chunks = Enum.chunk_every(caches.layers, 4)
-      validate_block4_templates!(engine, state_chunks, sparse?, f4_map)
-    else
-      validate_decode_1layer_templates!(engine, caches, sparse?)
+    cond do
+      ExpertOffload.any_offloaded?(engine.model) ->
+        off = Map.get(engine, :expert_offload)
+
+        if off == nil do
+          raise ArgumentError, "missing compiled expert_offload decode templates"
+        end
+
+        if sparse? and off.sparse_by_layer == nil do
+          raise ArgumentError,
+                "sparse decode requested at kv_len > #{engine.model.config.indexer_budget} but engine was compiled with compile_sparse: false"
+        end
+
+        :ok
+
+      engine.block_layers == 4 ->
+        f4_map = if sparse?, do: engine.ple1_block4_sparse_fns, else: engine.ple1_block4_dense_fns
+        state_chunks = Enum.chunk_every(caches.layers, 4)
+        validate_block4_templates!(engine, state_chunks, sparse?, f4_map)
+
+      true ->
+        validate_decode_1layer_templates!(engine, caches, sparse?)
     end
   end
 
@@ -1246,43 +1296,67 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
 
     dn_audits =
       for {_idx, :linear_attention, _sig, lw} <- unique_entries do
-        w_tmpl = Nx.to_template(lw)
-
-        audit =
-          compile_plan.(
-            :deltanet_decode,
-            fn h, cs, rs, w -> kernels.deltanet_layer.(h, cs, rs, w, b_opts) end,
-            [h1_tmpl, st.gdn_conv, st.gdn_rec, w_tmpl]
+        if ExpertOffload.offloaded_layer?(lw) do
+          ExpertOffload.audit_layer_variant(
+            :linear_attention,
+            lw,
+            cfg,
+            max_seq,
+            device_id,
+            compile_plan,
+            kernels
           )
+        else
+          w_tmpl = Nx.to_template(lw)
 
-        unless donated_slot?(Enum.at(audit.donation, 1)) and
-                 donated_slot?(Enum.at(audit.donation, 2)) do
-          raise "DeltaNet state donation audit failed: #{inspect(audit.donation)}"
+          audit =
+            compile_plan.(
+              :deltanet_decode,
+              fn h, cs, rs, w -> kernels.deltanet_layer.(h, cs, rs, w, b_opts) end,
+              [h1_tmpl, st.gdn_conv, st.gdn_rec, w_tmpl]
+            )
+
+          unless donated_slot?(Enum.at(audit.donation, 1)) and
+                   donated_slot?(Enum.at(audit.donation, 2)) do
+            raise "DeltaNet state donation audit failed: #{inspect(audit.donation)}"
+          end
+
+          audit
         end
-
-        audit
       end
 
     qsa_audits =
       for {_idx, :full_attention, _sig, lw} <- unique_entries do
-        w_tmpl = Nx.to_template(lw)
-
-        audit =
-          compile_plan.(
-            :qsa_decode_dense,
-            fn h, kc, vc, rk, bk, pos, w ->
-              kernels.qsa_layer.(h, kc, vc, rk, bk, pos, w, dense_opts)
-            end,
-            [h1_tmpl, st.qsa_kv, st.qsa_kv, st.idx_k, st.idx_k, pos_tmpl, w_tmpl]
+        if ExpertOffload.offloaded_layer?(lw) do
+          ExpertOffload.audit_layer_variant(
+            :full_attention,
+            lw,
+            cfg,
+            max_seq,
+            device_id,
+            compile_plan,
+            kernels
           )
+        else
+          w_tmpl = Nx.to_template(lw)
 
-        qsa_slots = Enum.slice(audit.donation, 1, 4)
+          audit =
+            compile_plan.(
+              :qsa_decode_dense,
+              fn h, kc, vc, rk, bk, pos, w ->
+                kernels.qsa_layer.(h, kc, vc, rk, bk, pos, w, dense_opts)
+              end,
+              [h1_tmpl, st.qsa_kv, st.qsa_kv, st.idx_k, st.idx_k, pos_tmpl, w_tmpl]
+            )
 
-        unless length(qsa_slots) == 4 and Enum.all?(qsa_slots, &donated_slot?/1) do
-          raise "QSA state donation audit failed: #{inspect(audit.donation)}"
+          qsa_slots = Enum.slice(audit.donation, 1, 4)
+
+          unless length(qsa_slots) == 4 and Enum.all?(qsa_slots, &donated_slot?/1) do
+            raise "QSA state donation audit failed: #{inspect(audit.donation)}"
+          end
+
+          audit
         end
-
-        audit
       end
 
     ple_audit =

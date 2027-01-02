@@ -35,6 +35,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
           ple_mode: :string,
           ple_offload: :boolean,
           ple_cache_mib: :integer,
+          expert_offload: :string,
+          expert_cache_mib: :integer,
+          expert_io_threads: :integer,
           speculative_mode: :string,
           draft_len: :integer,
           tree_nodes: :integer,
@@ -62,6 +65,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     ple_mode = resolve_ple_mode!(Keyword.get(opts, :ple_mode))
     ple_offload_opt = Keyword.get(opts, :ple_offload)
     ple_cache_opt = Keyword.get(opts, :ple_cache_mib)
+    expert_offload_opt = resolve_expert_offload!(Keyword.get(opts, :expert_offload))
+    expert_cache_opt = Keyword.get(opts, :expert_cache_mib)
+    expert_io_threads_opt = Keyword.get(opts, :expert_io_threads)
 
     if ple_mode == nil and (ple_offload_opt != nil or ple_cache_opt != nil) do
       _ = Qwen4.resolve_ple_offload_opts!(ple_offload_opt, ple_cache_opt)
@@ -163,7 +169,21 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
         lo =
           if ple_offload_opt != nil, do: Keyword.put(lo, :ple_offload, ple_offload_opt), else: lo
 
-        if ple_cache_opt != nil, do: Keyword.put(lo, :ple_cache_mib, ple_cache_opt), else: lo
+        lo = if ple_cache_opt != nil, do: Keyword.put(lo, :ple_cache_mib, ple_cache_opt), else: lo
+
+        lo =
+          if expert_offload_opt != nil,
+            do: Keyword.put(lo, :expert_offload, expert_offload_opt),
+            else: lo
+
+        lo =
+          if expert_cache_opt != nil,
+            do: Keyword.put(lo, :expert_cache_mib, expert_cache_opt),
+            else: lo
+
+        if expert_io_threads_opt != nil,
+          do: Keyword.put(lo, :expert_io_threads, expert_io_threads_opt),
+          else: lo
       end)
 
     info_opts =
@@ -207,8 +227,14 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
             do: "offloaded (TieredTable, cache=#{model.ple_cache_mib} MiB)",
             else: "GPU-resident"
 
+        moe_mode_str =
+          if Map.get(model, :expert_offload, false),
+            do:
+              " | MoE=offloaded (#{length(model.expert_offload_layers)}L, cache=#{model.expert_cache_mib} MiB)",
+            else: ""
+
         IO.puts(
-          "Block layers  : #{block_layers} | max_seq=#{max_seq} | gen_tokens=#{gen_tokens} | runs=#{runs} | PLE=#{ple_mode_str}#{spec_str}"
+          "Block layers  : #{block_layers} | max_seq=#{max_seq} | gen_tokens=#{gen_tokens} | runs=#{runs} | PLE=#{ple_mode_str}#{moe_mode_str}#{spec_str}"
         )
 
         IO.puts(
@@ -262,8 +288,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
 
         IO.puts("Compile time  : #{fmt1(engine.compile_ms)} ms")
 
-        # 3. Runtime zero-alloc donation verification across all 40 layers
-        verify_zero_alloc_layers!(engine)
+        # 3. Runtime zero-alloc donation verification across all 40 layers (resident mode)
+        if not Map.get(model, :expert_offload, false) do
+          verify_zero_alloc_layers!(engine)
+        end
 
         if spec_mode != :none do
           spec_m = if spec_mode == :prompt_lookup, do: draft_len + 1, else: tree_nodes
@@ -326,6 +354,16 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
                 "disk_read=#{fmt2(st.disk_read_bytes / (1024 * 1024))} MiB | fds=#{st.open_fds}"
             )
           end
+        end
+
+        if Map.get(model, :expert_offload, false) do
+          st = Qwen4.expert_offload_stats(model)
+
+          IO.puts(
+            "MoE offload   : #{st.layers}L | cache=#{fmt2(st.cache_bytes / (1024 * 1024))} / " <>
+              "#{fmt2(st.capacity_bytes / (1024 * 1024))} MiB | hits=#{st.hits} misses=#{st.misses} | " <>
+              "disk_read=#{fmt2(st.disk_read_bytes / (1024 * 1024))} MiB | fds=#{st.open_fds}"
+          )
         end
 
         if trace != nil do
@@ -515,6 +553,18 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
 
   defp resolve_ple_mode!(other) do
     raise ArgumentError, "--ple-mode must be auto, offload, or gpu, got #{inspect(other)}"
+  end
+
+  defp resolve_expert_offload!(nil), do: nil
+  defp resolve_expert_offload!("none"), do: false
+  defp resolve_expert_offload!("false"), do: false
+  defp resolve_expert_offload!("all"), do: :all
+  defp resolve_expert_offload!("true"), do: :all
+
+  defp resolve_expert_offload!(csv) when is_binary(csv) do
+    csv
+    |> String.split(",", trim: true)
+    |> Enum.map(&String.to_integer/1)
   end
 
   defp format_quant_banner(cfg) do

@@ -723,6 +723,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Layout do
     Enum.map(list, &tensor_signature/1)
   end
 
+  def tensor_signature(%{spec_sig: spec_sig}), do: {:offloaded_moe_meta, spec_sig}
   def tensor_signature(_opaque), do: :opaque
 
   @doc false
