@@ -3720,12 +3720,13 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         p.gate_off = 0u;
         p.up_off = p.is_paired ? 0u : p.N;
         p.has_bias = rng_u32(2u);
-        p.flags = rng_u32(4u);
         p.bm = (rng_u32(2u) == 0u) ? 16u : 32u;
+        p.flags = rng_u32(8u);
+        if (p.bm == 16u && (p.flags & 4u) != 0u && rng_u32(2u) == 0u) p.flags |= 8u;
         p.max_tiles = ((p.M * p.K_top) / p.bm) + p.E + 1u;
         c->tg[0] = 128u;
         c->grid[0] = p.max_tiles;
-        c->grid[1] = (uint32_t)dfm_m4_ceil_div_u64(p.N, 32u);
+        c->grid[1] = (uint32_t)dfm_m4_ceil_div_u64(p.N, ((p.flags & 8u) != 0u) ? 64u : 32u);
         memcpy(c->params, &p, sizeof(p));
     } else if (m->family == M4_FAM_QKV_POST_EX) {
         M4QkvPostExParams p;
@@ -7398,10 +7399,63 @@ static void test_moe_expert_glu_validation(void) {
     cmds[1].grid[1] = 2u;
 
     memcpy(&gp, cmds[1].params, sizeof(gp));
+    /* Accept skip_gemv (bit 2) at bm=32 with BN=32 grid.y */
     gp.flags = 4u;
     memcpy(cmds[1].params, &gp, sizeof(gp));
     plen = pack_plan(plan, sizeof(plan), cmds, ncmd, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, scr_ptr, &active, NULL) == DFM_M4_OK);
+
+    /* Reject nax_1x4 (bit 3) at bm=32, or without skip_gemv, or reserved bit 4 */
+    gp.flags = 12u;
+    memcpy(cmds[1].params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), cmds, ncmd, scr_b, 0u);
     CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, scr_ptr, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    gp.flags = 16u;
+    memcpy(cmds[1].params, &gp, sizeof(gp));
+    plen = pack_plan(plan, sizeof(plan), cmds, ncmd, scr_b, 0u);
+    CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, scr_ptr, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* Accept nax_1x4 (bit 3 | bit 2) at bm=16 with BN=64 grid.y=1, reject BN=32 grid.y=2 or missing bit 2 */
+    {
+        DfmM4Cmd c16[3];
+        memcpy(c16, cmds, sizeof(c16));
+        M4MoeRoutePlanParams rp16;
+        memcpy(&rp16, c16[0].params, sizeof(rp16));
+        rp16.bm = 16u;
+        rp16.max_tiles = rp16.pairs / 16u + rp16.E + 1u;
+        memcpy(c16[0].params, &rp16, sizeof(rp16));
+        uint64_t sp_len = (uint64_t)rp16.pairs * 4u;
+        uint64_t sp_st = (sp_len + 255u) & ~255u;
+        uint64_t td_len = (uint64_t)rp16.max_tiles * 16u;
+        uint64_t td_st = (td_len + 255u) & ~255u;
+        uint64_t scr16_b = sp_st + td_st + 256u;
+        DfmM4BufBinding scr16 = make_binding(30u, 0u, scr16_b, scr16_b);
+        c16[0].args[2] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_WRITE, 0u, sp_st, td_len);
+        c16[0].args[3] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_WRITE, 0u, sp_st + td_st, 4u);
+        c16[1].args[8] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_READ, 0u, sp_st, td_len);
+        c16[1].args[9] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_READ, 0u, sp_st + td_st, 4u);
+        M4GatherQmmExpertGluParams gp16;
+        memcpy(&gp16, cmds[1].params, sizeof(gp16));
+        gp16.bm = 16u;
+        gp16.max_tiles = rp16.max_tiles;
+        gp16.flags = 14u; /* round_step | skip_gemv | nax_1x4_bn64 */
+        c16[1].grid[0] = gp16.max_tiles;
+        c16[1].grid[1] = 1u; /* N=64 -> ceil_div(64, 64) = 1 */
+        memcpy(c16[1].params, &gp16, sizeof(gp16));
+        plen = pack_plan(plan, sizeof(plan), c16, ncmd, scr16_b, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, &scr16, &active, NULL) == DFM_M4_OK);
+
+        c16[1].grid[1] = 2u; /* wrong grid.y for nax_1x4_bn64 */
+        plen = pack_plan(plan, sizeof(plan), c16, ncmd, scr16_b, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, &scr16, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+        c16[1].grid[1] = 1u;
+        gp16.flags = 10u; /* nax_1x4 without skip_gemv */
+        memcpy(c16[1].params, &gp16, sizeof(gp16));
+        plen = pack_plan(plan, sizeof(plan), c16, ncmd, scr16_b, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, ins, nin, outs, nout, &scr16, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
 
     gp.flags = 2u; gp.gate_off = 1u;
     memcpy(cmds[1].params, &gp, sizeof(gp));

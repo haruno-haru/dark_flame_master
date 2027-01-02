@@ -35,7 +35,9 @@ ALLOWED_NOINLINE_PATTERNS = {
     ),
     "moe.metal": (
         "dfm_moe_w4_full_f32_fallback_16",
+        "dfm_moe_w4_full_f32_fallback_32",
         "dfm_moe_expert_unaligned_x",
+        "dfm_moe_expert_glu_fallback_16",
         "dfm_moe_expert_glu_unaligned_x",
     ),
     "gemm.metal": (

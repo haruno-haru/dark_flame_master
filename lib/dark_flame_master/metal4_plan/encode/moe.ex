@@ -498,47 +498,136 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Moe do
         td_r = make_arg(space_scratch(), arg_read(), 0, base + sp_stride, td_len)
         nt_r = make_arg(space_scratch(), arg_read(), 0, base + sp_stride + td_stride, 4)
 
-        args = [
-          resolve_buf(s.x_id, arg_read(), ctx),
-          gw_arg,
-          resolve_buf(s.gate_s_id, arg_read(), ctx),
-          if(s.has_bias?, do: resolve_buf(s.gate_b_id, arg_read(), ctx), else: null_arg()),
-          uw_arg,
-          if(s.paired?, do: resolve_buf(s.up_s_id, arg_read(), ctx), else: null_arg()),
-          if(s.paired? and s.has_bias?,
-            do: resolve_buf(s.up_b_id, arg_read(), ctx),
-            else: null_arg()
-          ),
-          sp_r,
-          td_r,
-          nt_r,
-          resolve_buf(s.out_id, arg_write(), ctx)
-        ]
+        case Map.get(ctx.moe_glu_split, s.id) do
+          {true, buf_len, buf_stride, _tot} ->
+            # On wide dies at bm=16 (M=9..383), concurrent 8-acc split gate/up NAX beats 16-acc fused GLU.
+            {exp_kid, bin_kid} =
+              case s.type do
+                {:bf, 16} -> {k_gather_qmm_w4g64_expert_bf16(), k_elem_binary_bf16()}
+                {:f, 16} -> {k_gather_qmm_w4g64_expert_f16(), k_elem_binary_f16()}
+              end
 
-        flags = bit(s.silu_on_up?, 0) ||| bit(Map.get(s, :round_step?, false), 1)
+            {tmp_base, _} = Map.fetch!(ctx.scratch, {:moe_glu_split_tmp, s.id})
+            g_w = make_arg(space_scratch(), arg_write(), 0, tmp_base, buf_len)
+            g_r = make_arg(space_scratch(), arg_read(), 0, tmp_base, buf_len)
+            u_w = make_arg(space_scratch(), arg_write(), 0, tmp_base + buf_stride, buf_len)
+            u_r = make_arg(space_scratch(), arg_read(), 0, tmp_base + buf_stride, buf_len)
 
-        params =
-          <<u32!(m)::unsigned-little-32, u32!(k_top)::unsigned-little-32,
-            u32!(e)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
-            u32!(w_rows)::unsigned-little-32, u32!(s.gate_off)::unsigned-little-32,
-            u32!(s.up_off)::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
-            bool_u32(s.paired?)::unsigned-little-32, u32!(flags)::unsigned-little-32,
-            u32!(bm)::unsigned-little-32, u32!(max_tiles)::unsigned-little-32,
-            0::unsigned-little-32>>
+            x_r = resolve_buf(s.x_id, arg_read(), ctx)
+            gs_r = resolve_buf(s.gate_s_id, arg_read(), ctx)
 
-        [
-          pack_cmd(
-            kid,
-            no_inplace(),
-            no_alias(),
-            no_alias(),
-            0,
-            {max_tiles, ceil_div(n, 32), 1},
-            {128, 1, 1},
-            args,
-            params
-          )
-        ]
+            gb_r =
+              if(s.has_bias?, do: resolve_buf(s.gate_b_id, arg_read(), ctx), else: null_arg())
+
+            us_r = resolve_buf(s.up_s_id, arg_read(), ctx)
+            ub_r = if(s.has_bias?, do: resolve_buf(s.up_b_id, arg_read(), ctx), else: null_arg())
+            pairs = m * k_top
+
+            exp_params =
+              <<u32!(pairs)::unsigned-little-32, u32!(e)::unsigned-little-32,
+                u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+                u32!(m)::unsigned-little-32, u32!(k_top)::unsigned-little-32,
+                0::unsigned-little-32, bool_u32(s.has_bias?)::unsigned-little-32,
+                0::unsigned-little-32, u32!(bm)::unsigned-little-32,
+                u32!(max_tiles)::unsigned-little-32, 0::unsigned-little-32>>
+
+            tot_elems = pairs * n
+
+            bin_params =
+              <<u32!(tot_elems)::unsigned-little-32, 6::unsigned-little-32, 0::unsigned-little-32,
+                0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+                0::unsigned-little-32, 0::unsigned-little-32>>
+
+            {silu_a, silu_b} = if s.silu_on_up?, do: {u_r, g_r}, else: {g_r, u_r}
+
+            [
+              pack_cmd(
+                exp_kid,
+                no_inplace(),
+                no_alias(),
+                no_alias(),
+                0,
+                {max_tiles, ceil_div(n, 64), 1},
+                {128, 1, 1},
+                [x_r, gw_arg, gs_r, gb_r, sp_r, td_r, nt_r, null_arg(), g_w],
+                exp_params
+              ),
+              pack_cmd(
+                exp_kid,
+                no_inplace(),
+                no_alias(),
+                no_alias(),
+                0,
+                {max_tiles, ceil_div(n, 64), 1},
+                {128, 1, 1},
+                [x_r, uw_arg, us_r, ub_r, sp_r, td_r, nt_r, null_arg(), u_w],
+                exp_params
+              ),
+              pack_cmd(
+                bin_kid,
+                no_inplace(),
+                no_alias(),
+                no_alias(),
+                0,
+                {ceil_div(tot_elems, 256), 1, 1},
+                {256, 1, 1},
+                [silu_a, silu_b, resolve_buf(s.out_id, arg_write(), ctx)],
+                bin_params
+              )
+            ]
+
+          _ ->
+            args = [
+              resolve_buf(s.x_id, arg_read(), ctx),
+              gw_arg,
+              resolve_buf(s.gate_s_id, arg_read(), ctx),
+              if(s.has_bias?, do: resolve_buf(s.gate_b_id, arg_read(), ctx), else: null_arg()),
+              uw_arg,
+              if(s.paired?, do: resolve_buf(s.up_s_id, arg_read(), ctx), else: null_arg()),
+              if(s.paired? and s.has_bias?,
+                do: resolve_buf(s.up_b_id, arg_read(), ctx),
+                else: null_arg()
+              ),
+              sp_r,
+              td_r,
+              nt_r,
+              resolve_buf(s.out_id, arg_write(), ctx)
+            ]
+
+            skip_gemv? = DarkFlameMaster.Metal4Plan.MoePeephole.wide_gpu_die?(ctx.gpu_core_count)
+            nax_1x4? = skip_gemv? and bm == 16
+            bn = if nax_1x4?, do: 64, else: 32
+
+            flags =
+              bit(s.silu_on_up?, 0) |||
+                bit(Map.get(s, :round_step?, false), 1) |||
+                bit(skip_gemv?, 2) |||
+                bit(nax_1x4?, 3)
+
+            params =
+              <<u32!(m)::unsigned-little-32, u32!(k_top)::unsigned-little-32,
+                u32!(e)::unsigned-little-32, u32!(n)::unsigned-little-32,
+                u32!(k)::unsigned-little-32, u32!(w_rows)::unsigned-little-32,
+                u32!(s.gate_off)::unsigned-little-32, u32!(s.up_off)::unsigned-little-32,
+                bool_u32(s.has_bias?)::unsigned-little-32,
+                bool_u32(s.paired?)::unsigned-little-32, u32!(flags)::unsigned-little-32,
+                u32!(bm)::unsigned-little-32, u32!(max_tiles)::unsigned-little-32,
+                0::unsigned-little-32>>
+
+            [
+              pack_cmd(
+                kid,
+                no_inplace(),
+                no_alias(),
+                no_alias(),
+                0,
+                {max_tiles, ceil_div(n, bn), 1},
+                {128, 1, 1},
+                args,
+                params
+              )
+            ]
+        end
 
       m > 8 ->
         throw(:metal4_encode_unsupported)

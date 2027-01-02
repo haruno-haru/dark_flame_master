@@ -270,6 +270,9 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   defp op_ephemeral_def({:gated_delta_step, s}) when is_map(s),
     do: {:ok, {:gdn_chunk_tmp, Map.fetch!(s, :y_id)}}
 
+  defp op_ephemeral_def({:gather_qmm_glu, s}) when is_map(s),
+    do: {:ok, {:moe_glu_split_tmp, Map.fetch!(s, :id)}}
+
   defp op_ephemeral_def(_op), do: :none
 
   defp op_ephemeral_use({tag, s}) when tag in [:gather_qmm, :gather_qmm_glu] and is_map(s) do
@@ -333,6 +336,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
           {:topk_radix_tmp, _} -> def_idx
           {:q2_shortlist_tmp, _} -> def_idx
           {:gdn_chunk_tmp, _} -> def_idx
+          {:moe_glu_split_tmp, _} -> def_idx
           {:moe_route_tmp, _} -> max(def_idx, Map.get(uses, key, def_idx))
           nid -> max(def_idx, Map.get(uses, nid, def_idx))
         end
@@ -567,6 +571,9 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
           acc
       end)
 
+    moe_glu_split =
+      compute_moe_glu_split_meta(plan.ops, dims_tuple, moe_routes, gpu_core_count)
+
     # 2. Greedy first-fit liveness scratch packing (256-byte aligned)
     {scratch_map, total_scratch} =
       Enum.reduce(plan.scratch_intervals, {%{}, [], 0}, fn {key, def_i, last_i},
@@ -617,6 +624,10 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
               {_, _, _, _, tot} = Map.fetch!(gdn_chunk, oid)
               tot
 
+            {:moe_glu_split_tmp, gid} ->
+              {_, _, _, tot} = Map.fetch!(moe_glu_split, gid)
+              tot
+
             nid ->
               eval_dim(Map.fetch!(plan.node_bytes, nid), dims_tuple)
           end
@@ -651,6 +662,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
       topk_radix: topk_radix,
       q2_shortlist: q2_shortlist,
       gdn_chunk: gdn_chunk,
+      moe_glu_split: moe_glu_split,
       staged_w4_ok?: staged_w4_ok?,
       prefill_nax_ok?: prefill_nax_ok?,
       apple11?: apple11?,
@@ -837,6 +849,43 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
           end
 
         Map.put(acc, s.out_id, entry)
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp compute_moe_glu_split_meta(ops, dims_tuple, moe_routes, gpu_core_count) do
+    wide_die? = DarkFlameMaster.Metal4Plan.MoePeephole.wide_gpu_die?(gpu_core_count)
+    forced_glu? = DarkFlameMaster.Metal4Plan.MoePeephole.moe_expert_glu_forced?()
+
+    Enum.reduce(ops, %{}, fn
+      {:gather_qmm_glu, s}, acc ->
+        bits = Map.get(s, :bits, 4)
+        route_entry = if bits == 4, do: Map.get(moe_routes, Map.get(s, :route_id)), else: nil
+
+        entry =
+          case route_entry do
+            {true, 16, _, _, _, _, _, _}
+            when wide_die? and not forced_glu? and s.paired? ->
+              m = eval_dim(s.m, dims_tuple)
+              k_top = eval_dim(s.k_top, dims_tuple)
+              n = eval_dim(s.n, dims_tuple)
+              round_step? = Map.get(s, :round_step?, false)
+
+              if round_step? and m > 0 and k_top > 0 and n > 0 and m * k_top * n <= max_u32() do
+                buf_len = m * k_top * n * 2
+                buf_stride = align256(buf_len)
+                {true, buf_len, buf_stride, buf_stride * 2}
+              else
+                {false, 0, 0, 0}
+              end
+
+            _ ->
+              {false, 0, 0, 0}
+          end
+
+        Map.put(acc, s.id, entry)
 
       _, acc ->
         acc

@@ -83,19 +83,33 @@ defmodule DarkFlameMaster.Metal4Plan.MoePeephole do
   @doc false
   def moe_expert_glu_enabled? do
     case System.get_env("DFM_M4_MOE_EXPERT_GLU") do
-      v when v in ["1", "true", "TRUE", "yes", "on"] ->
-        true
+      v when v in ["0", "false", "FALSE", "no", "off"] -> false
+      _ -> true
+    end
+  end
 
-      v when v in ["0", "false", "FALSE", "no", "off"] ->
-        false
+  @doc false
+  def moe_expert_glu_forced? do
+    System.get_env("DFM_M4_MOE_EXPERT_GLU") in ["1", "true", "TRUE", "yes", "on"]
+  end
 
-      _ ->
-        info = Metal4Plan.bridge_info()
-        dev_name = info |> Map.get(:device_name, "") |> to_string()
-        gpu_arch = info |> Map.get(:gpu_arch, "") |> to_string()
+  @doc false
+  def wide_gpu_die?(gpu_core_count) when is_integer(gpu_core_count) and gpu_core_count > 0 do
+    gpu_core_count >= 24
+  end
 
-        not (String.ends_with?(gpu_arch, "s") or String.ends_with?(gpu_arch, "d") or
-               String.contains?(dev_name, "Max") or String.contains?(dev_name, "Ultra"))
+  def wide_gpu_die?(_gpu_core_count) do
+    info = Metal4Plan.bridge_info()
+    cores = Map.get(info, :gpu_core_count, 0) || 0
+
+    if cores > 0 do
+      cores >= 24
+    else
+      dev_name = info |> Map.get(:device_name, "") |> to_string()
+      gpu_arch = info |> Map.get(:gpu_arch, "") |> to_string()
+
+      String.ends_with?(gpu_arch, "s") or String.ends_with?(gpu_arch, "d") or
+        String.contains?(dev_name, "Max") or String.contains?(dev_name, "Ultra")
     end
   end
 

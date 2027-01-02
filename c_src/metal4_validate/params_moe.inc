@@ -779,7 +779,8 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
                 p.E == 0u || p.E > 1024u || p.N == 0u ||
                 p.K == 0u || p.K > (uint32_t)INT32_MAX || (p.K % 64u) != 0u ||
                 p.w_rows == 0u || p.has_bias > 1u || p.is_paired > 1u ||
-                (p.flags & ~3u) != 0u || (p.bm != 16u && p.bm != 32u) ||
+                (p.flags & ~0xFu) != 0u || (p.bm != 16u && p.bm != 32u) ||
+                ((p.flags & 8u) != 0u && (p.bm != 16u || (p.flags & 4u) == 0u)) ||
                 p.max_tiles == 0u || p.pad0 != 0u) {
                 return DFM_M4_E_BOUNDS;
             }
@@ -796,7 +797,8 @@ static int32_t dfm_m4_validate_params_moe(M4ParamValCtx *vc) {
             if (expected_max_tiles > UINT32_MAX || p.max_tiles != expected_max_tiles) {
                 return DFM_M4_E_BOUNDS;
             }
-            uint64_t gy_need = dfm_m4_ceil_div_u64(p.N, 32u);
+            uint64_t bn = ((p.flags & 8u) != 0u) ? 64u : 32u;
+            uint64_t gy_need = dfm_m4_ceil_div_u64(p.N, bn);
             uint64_t gx_tot = 0u;
             if (!dfm_m4_mul_u64(p.max_tiles, 128u, &gx_tot) || gx_tot > UINT32_MAX ||
                 cmd->grid[0] != p.max_tiles || cmd->grid[1] != gy_need || cmd->grid[2] != 1u) {

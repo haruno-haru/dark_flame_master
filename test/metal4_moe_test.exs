@@ -1094,11 +1094,52 @@ defmodule DarkFlameMaster.Metal4MoeTest do
         [{215, {egx_sp, egy_sp, 1}, 128, egp_sp}] = Enum.filter(cmds_sp, &(elem(&1, 0) == 215))
 
         <<16::unsigned-little-32, 4::unsigned-little-32, 16::unsigned-little-32,
-          n_eg_sp::unsigned-little-32, _::binary-size(28), egbm_sp::unsigned-little-32,
-          egmt_sp::unsigned-little-32, _::binary>> = egp_sp
+          n_eg_sp::unsigned-little-32, _::binary-size(24), egfl_sp::unsigned-little-32,
+          egbm_sp::unsigned-little-32, egmt_sp::unsigned-little-32, _::binary>> = egp_sp
 
+        bn_sp = if Bitwise.band(egfl_sp, 8) != 0, do: 64, else: 32
         assert {egbm_sp, egmt_sp} == {16, 21}
-        assert egx_sp == 21 and egy_sp == div(n_eg_sp + 31, 32)
+        assert egx_sp == 21 and egy_sp == div(n_eg_sp + bn_sp - 1, bn_sp)
+
+        # Wide-die policy: forced DFM_M4_MOE_EXPERT_GLU=1 sets skip_gemv+nax_1x4_bn64 at bm=16;
+        # default auto policy splits bm=16 into [156, 156, 74] and fuses bm=32 into [215] (skip_gemv).
+        {:ok, wide_plan} =
+          Metal4Plan.compile(dyn_graph,
+            staged_w4_ok: true,
+            prefill_nax_ok: true,
+            gpu_core_count: 40
+          )
+
+        {:ok, bin_w16_forced, _} = Metal4Plan.encode(wide_plan, {16})
+
+        [{215, {21, 1, 1}, 128, egp_w16}] =
+          Enum.filter(extract_route_and_expert.(bin_w16_forced), &(elem(&1, 0) == 215))
+
+        <<_::binary-size(40), fl_w16::unsigned-little-32, 16::unsigned-little-32, _::binary>> =
+          egp_w16
+
+        assert Bitwise.band(fl_w16, 12) == 12
+
+        {:ok, bin_w128, _} = Metal4Plan.encode(wide_plan, {128})
+
+        [{215, {33, 2, 1}, 128, egp_w128}] =
+          Enum.filter(extract_route_and_expert.(bin_w128), &(elem(&1, 0) == 215))
+
+        <<_::binary-size(40), fl_w128::unsigned-little-32, 32::unsigned-little-32, _::binary>> =
+          egp_w128
+
+        assert Bitwise.band(fl_w128, 12) == 4
+
+        System.delete_env("DFM_M4_MOE_EXPERT_GLU")
+        {:ok, bin_w16_auto, _} = Metal4Plan.encode(wide_plan, {16})
+        kids_w16_auto = plan_kernel_ids(bin_w16_auto)
+        assert 215 not in kids_w16_auto and Enum.count(kids_w16_auto, &(&1 == 156)) == 3
+        assert 74 in kids_w16_auto
+
+        {:ok, bin_w128_auto, _} = Metal4Plan.encode(wide_plan, {128})
+        kids_w128_auto = plan_kernel_ids(bin_w128_auto)
+        assert 215 in kids_w128_auto and Enum.count(kids_w128_auto, &(&1 == 156)) == 1
+        System.put_env("DFM_M4_MOE_EXPERT_GLU", "1")
 
         experts_sp = Enum.filter(cmds_sp, &(elem(&1, 0) == 156))
         assert length(experts_sp) == 1

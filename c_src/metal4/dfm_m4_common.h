@@ -467,7 +467,7 @@ struct GatherQmmExpertGluParams {
     uint up_off;
     uint has_bias;
     uint is_paired;       /* 0: stacked single weight, 1: separate gate/up weights */
-    uint flags;           /* bit0: silu_on_up, bit1: round_step */
+    uint flags;           /* bit0: silu_on_up, bit1: round_step, bit2: skip_gemv, bit3: nax_1x4_bn64 */
     uint bm;              /* 16 or 32 */
     uint max_tiles;
     uint pad0;
