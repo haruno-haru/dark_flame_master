@@ -2394,6 +2394,133 @@ static const uint8_t *dfm_tt_fetch_page_miss_locked(
 }
 
 /*
+ * Lock-held SLRU/LRU cache-fill transaction shared by row-gather and slab-gather
+ * prefetchers: sorts miss_keys, reserves slots (rolling back cleanly on slab OOM),
+ * coalesces contiguous runs for pooled I/O, inserts succeeded pages in reverse
+ * demand order, and updates cache stats.
+ *
+ * Returns:
+ *   1 : batch read and inserted; starting page is now resident in cache
+ *   0 : slab OOM while reserving slots (all reserved slots returned to free_head)
+ *  -1 : I/O error or unexpected EOF (*out_errno / *out_eof set; succeeded pages
+ *       still inserted, failed slots returned to free_head)
+ */
+static DFM_TT_NOINLINE int dfm_tt_coalesce_fill_batch_locked(
+    DfmTieredTable *t,
+    DfmTtPageKey *miss_keys,
+    uint32_t miss_count,
+    uint32_t *prefetch_seq_io,
+    int *out_errno,
+    int *out_eof
+) {
+    /* Sort before reserving slots so fresh slab fills land contiguously for zero-copy pread. */
+    dfm_tt_sort_page_keys(miss_keys, miss_count);
+
+    int32_t sorted_slots[DFM_TT_MAX_BATCH_PAGES];
+    uint8_t *page_ptrs[DFM_TT_MAX_BATCH_PAGES];
+    uint32_t reserved = 0u;
+    int evicted_any = 0;
+
+    for (uint32_t s = 0u; s < miss_count; s++) {
+        int32_t slot = dfm_tt_acquire_lru_slot_locked(t, &evicted_any);
+        if (slot < 0) break;
+        sorted_slots[reserved] = slot;
+        page_ptrs[reserved] = dfm_tt_slot_ptr(t, slot);
+        reserved++;
+    }
+
+    if (reserved < miss_count) {
+        for (uint32_t s = 0u; s < reserved; s++) {
+            int32_t slot = sorted_slots[s];
+            t->nodes[slot].lru_prev = -1;
+            t->nodes[slot].lru_next = t->free_head;
+            t->nodes[slot].hash_slot = -1;
+            t->nodes[slot].prefetch_seq = 0u;
+            t->free_head = slot;
+        }
+        if (evicted_any) {
+            dfm_tt_update_cache_stats_locked(t);
+        }
+        return 0;
+    }
+
+    DfmTtIoTask tasks[DFM_TT_MAX_BATCH_PAGES];
+    uint32_t task_count = dfm_tt_build_coalesced_tasks(t, miss_keys, reserved, page_ptrs, tasks);
+
+    dfm_tt_io_pool_execute_locked(t, tasks, task_count, reserved);
+
+    uint8_t page_ok[DFM_TT_MAX_BATCH_PAGES];
+    uint32_t page_valid[DFM_TT_MAX_BATCH_PAGES];
+    uint32_t orig_to_sorted[DFM_TT_MAX_BATCH_PAGES];
+    int first_err = 0;
+    int first_eof = 0;
+    uint64_t total_read_bytes = 0u;
+
+    for (uint32_t s = 0u; s < reserved; s++) {
+        orig_to_sorted[miss_keys[s].orig_idx] = s;
+        page_ok[s] = 0u;
+        page_valid[s] = 0u;
+    }
+
+    for (uint32_t ti = 0u; ti < task_count; ti++) {
+        uint32_t rs = tasks[ti].run_start;
+        uint32_t rc = tasks[ti].page_count;
+        if (!tasks[ti].ok) {
+            if (!first_eof && first_err == 0) {
+                first_eof = tasks[ti].err_eof;
+                first_err = tasks[ti].err_errno;
+            }
+        } else {
+            total_read_bytes += tasks[ti].read_bytes;
+            for (uint32_t j = 0u; j < rc; j++) {
+                page_ok[rs + j] = 1u;
+                page_valid[rs + j] = (j + 1u < rc)
+                    ? (uint32_t)DFM_TT_PAGE_SIZE
+                    : tasks[ti].last_valid_bytes;
+            }
+        }
+    }
+
+    int batch_ok = (!first_eof && first_err == 0);
+    if (batch_ok && *prefetch_seq_io == 0u) {
+        t->gather_seq = (t->gather_seq + 1u) & DFM_TT_PREFETCH_SEQ_MASK;
+        if (t->gather_seq == 0u) t->gather_seq = 1u;
+        *prefetch_seq_io = t->gather_seq;
+    }
+    uint32_t tag_seq = batch_ok ? *prefetch_seq_io : 0u;
+
+    /* Insert in reverse demand order so orig_idx == 0 sits at MRU head. */
+    for (uint32_t k = reserved; k > 0u; k--) {
+        uint32_t s = orig_to_sorted[k - 1u];
+        int32_t slot = sorted_slots[s];
+        if (page_ok[s]) {
+            dfm_tt_insert_new_slot_locked(
+                t, slot, miss_keys[s].fd_idx, miss_keys[s].page_idx, page_valid[s], tag_seq, 0
+            );
+        } else {
+            t->nodes[slot].lru_prev = -1;
+            t->nodes[slot].lru_next = t->free_head;
+            t->nodes[slot].hash_slot = -1;
+            t->nodes[slot].prefetch_seq = 0u;
+            t->free_head = slot;
+        }
+    }
+
+    dfm_tt_update_cache_stats_locked(t);
+    atomic_fetch_add_explicit(&t->stat_misses, (uint64_t)reserved, memory_order_relaxed);
+    if (total_read_bytes > 0u) {
+        atomic_fetch_add_explicit(&t->stat_disk_read_bytes, total_read_bytes, memory_order_relaxed);
+    }
+
+    if (!batch_ok) {
+        *out_eof = first_eof;
+        *out_errno = first_err;
+        return -1;
+    }
+    return 1;
+}
+
+/*
  * Bounded sorted & coalesced cold-miss prefetch for LRU/SLRU-cached handles.
  *
  * Scans forward from (start_tok, start_h, start_comp, start_done) collecting
@@ -2538,112 +2665,13 @@ static DFM_TT_NOINLINE int dfm_tt_prefetch_batch_locked(
         return 0;
     }
 
-    /* Sort before reserving slots so fresh slab fills land contiguously for zero-copy pread. */
-    dfm_tt_sort_page_keys(miss_keys, miss_count);
-
-    int32_t sorted_slots[DFM_TT_MAX_BATCH_PAGES];
-    uint8_t *page_ptrs[DFM_TT_MAX_BATCH_PAGES];
-    uint32_t reserved = 0u;
-    int evicted_any = 0;
-
-    for (uint32_t s = 0u; s < miss_count; s++) {
-        int32_t slot = dfm_tt_acquire_lru_slot_locked(t, &evicted_any);
-        if (slot < 0) break;
-        sorted_slots[reserved] = slot;
-        page_ptrs[reserved] = dfm_tt_slot_ptr(t, slot);
-        reserved++;
-    }
-
-    if (reserved < miss_count) {
-        for (uint32_t s = 0u; s < reserved; s++) {
-            int32_t slot = sorted_slots[s];
-            t->nodes[slot].lru_prev = -1;
-            t->nodes[slot].lru_next = t->free_head;
-            t->nodes[slot].hash_slot = -1;
-            t->nodes[slot].prefetch_seq = 0u;
-            t->free_head = slot;
-        }
-        if (evicted_any) {
-            dfm_tt_update_cache_stats_locked(t);
-        }
+    int rc = dfm_tt_coalesce_fill_batch_locked(
+        t, miss_keys, miss_count, prefetch_seq_io, out_errno, out_eof
+    );
+    if (rc == 0) {
         *skip_until_step_io = total_steps;
-        return 0;
     }
-
-    DfmTtIoTask tasks[DFM_TT_MAX_BATCH_PAGES];
-    uint32_t task_count = dfm_tt_build_coalesced_tasks(t, miss_keys, reserved, page_ptrs, tasks);
-
-    dfm_tt_io_pool_execute_locked(t, tasks, task_count, reserved);
-
-    uint8_t page_ok[DFM_TT_MAX_BATCH_PAGES];
-    uint32_t page_valid[DFM_TT_MAX_BATCH_PAGES];
-    uint32_t orig_to_sorted[DFM_TT_MAX_BATCH_PAGES];
-    int first_err = 0;
-    int first_eof = 0;
-    uint64_t total_read_bytes = 0u;
-
-    for (uint32_t s = 0u; s < reserved; s++) {
-        orig_to_sorted[miss_keys[s].orig_idx] = s;
-        page_ok[s] = 0u;
-        page_valid[s] = 0u;
-    }
-
-    for (uint32_t ti = 0u; ti < task_count; ti++) {
-        uint32_t rs = tasks[ti].run_start;
-        uint32_t rc = tasks[ti].page_count;
-        if (!tasks[ti].ok) {
-            if (!first_eof && first_err == 0) {
-                first_eof = tasks[ti].err_eof;
-                first_err = tasks[ti].err_errno;
-            }
-        } else {
-            total_read_bytes += tasks[ti].read_bytes;
-            for (uint32_t j = 0u; j < rc; j++) {
-                page_ok[rs + j] = 1u;
-                page_valid[rs + j] = (j + 1u < rc)
-                    ? (uint32_t)DFM_TT_PAGE_SIZE
-                    : tasks[ti].last_valid_bytes;
-            }
-        }
-    }
-
-    int batch_ok = (!first_eof && first_err == 0);
-    if (batch_ok && *prefetch_seq_io == 0u) {
-        t->gather_seq = (t->gather_seq + 1u) & DFM_TT_PREFETCH_SEQ_MASK;
-        if (t->gather_seq == 0u) t->gather_seq = 1u;
-        *prefetch_seq_io = t->gather_seq;
-    }
-    uint32_t tag_seq = batch_ok ? *prefetch_seq_io : 0u;
-
-    /* Insert in reverse demand order so orig_idx == 0 sits at MRU head. */
-    for (uint32_t k = reserved; k > 0u; k--) {
-        uint32_t s = orig_to_sorted[k - 1u];
-        int32_t slot = sorted_slots[s];
-        if (page_ok[s]) {
-            dfm_tt_insert_new_slot_locked(
-                t, slot, miss_keys[s].fd_idx, miss_keys[s].page_idx, page_valid[s], tag_seq, 0
-            );
-        } else {
-            t->nodes[slot].lru_prev = -1;
-            t->nodes[slot].lru_next = t->free_head;
-            t->nodes[slot].hash_slot = -1;
-            t->nodes[slot].prefetch_seq = 0u;
-            t->free_head = slot;
-        }
-    }
-
-    dfm_tt_update_cache_stats_locked(t);
-    atomic_fetch_add_explicit(&t->stat_misses, (uint64_t)reserved, memory_order_relaxed);
-    if (total_read_bytes > 0u) {
-        atomic_fetch_add_explicit(&t->stat_disk_read_bytes, total_read_bytes, memory_order_relaxed);
-    }
-
-    if (!batch_ok) {
-        *out_eof = first_eof;
-        *out_errno = first_err;
-        return -1;
-    }
-    return 1;
+    return rc;
 }
 
 static DFM_TT_NOINLINE int dfm_tt_read_bytes_cached_slow_locked(
