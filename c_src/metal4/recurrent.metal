@@ -264,7 +264,7 @@ static inline half dfm_gd_half_lo_residual(float sv, half hh) {
 
 /* Exact forward substitution for unit lower-triangular 16x16 (I + A)^{-1}.
  * Scalar SSA registers t0..t15 avoid local-array stack spilling. */
-static inline void dfm_gd_invert_unit_lower_16(threadgroup float *sm_T, uint lid) {
+__attribute__((always_inline)) static inline void dfm_gd_invert_unit_lower_16(threadgroup float *sm_T, uint lid) {
     float t0  = (lid ==  0u) ? 1.0f : 0.0f;
     float t1  = (lid ==  1u) ? 1.0f : 0.0f;
     float t2  = (lid ==  2u) ? 1.0f : 0.0f;
@@ -450,7 +450,7 @@ static inline float dfm_gd_load_alog(
 }
 
 template <typename T>
-static inline float dfm_gd_compute_g_pre(
+__attribute__((always_inline)) static inline float dfm_gd_compute_g_pre(
     const device uchar *g_or_a,
     ulong idx,
     float alog_f,
@@ -681,7 +681,7 @@ static void dfm_gated_delta_small_t_impl(
  * 32 FP32 state regs/lane) using 2-half FP32-accurate NAX matmul2d and direct cumulative
  * decay products (zero log/exp, safe when g_t == 0). */
 template <typename T, bool NEEDS_ROW_SCALE>
-static void dfm_gated_delta_chunked_16b_impl(
+__attribute__((always_inline)) static inline void dfm_gated_delta_chunked_16b_impl(
     const device T *q,
     const device T *k,
     const device T *v,
@@ -1124,7 +1124,7 @@ static void dfm_gated_delta_chunked_16b_impl(
 }
 
 /* Chunked NAX block-solved Gated DeltaNet prefill for native FP32 (T >= 32, Dk == 128, Dv % 32 == 0). */
-static void dfm_gated_delta_chunked_f32_impl(
+__attribute__((always_inline)) static inline void dfm_gated_delta_chunked_f32_impl(
     const device float *q,
     const device float *k,
     const device float *v,
@@ -1758,7 +1758,7 @@ kernel void dfm_m4_gated_delta_packed_f32(
  * ========================================================================= */
 
 template <typename T>
-static inline void dfm_gd_norm_load_qk_once(
+__attribute__((always_inline)) static inline void dfm_gd_norm_load_qk_once(
     const device T *src,
     threadgroup float *dst,
     uint Dk,

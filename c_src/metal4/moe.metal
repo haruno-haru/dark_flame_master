@@ -18,7 +18,7 @@ static inline long dfm_moe_read_idx(const device uchar *buf, ulong idx, uint is_
 }
 
 template <typename T>
-static inline float4 dfm_moe_w4_quad_aff(
+__attribute__((always_inline)) static inline float4 dfm_moe_w4_quad_aff(
     uint4 wd,
     float sc,
     float bi,
@@ -43,7 +43,7 @@ static inline float4 dfm_moe_w4_quad_aff(
 }
 
 template <typename T>
-static inline float4 dfm_moe_w4_quad_sym(
+__attribute__((always_inline)) static inline float4 dfm_moe_w4_quad_sym(
     uint4 wd,
     float sc,
     const device vec<T, 4> *x4,
@@ -67,7 +67,7 @@ static inline float4 dfm_moe_w4_quad_sym(
 }
 
 template <typename T>
-static inline float4 dfm_moe_w4_quad_scalar(
+__attribute__((always_inline)) static inline float4 dfm_moe_w4_quad_scalar(
     uint4 wd,
     float sc,
     float bi,
@@ -166,7 +166,7 @@ static inline DfmMoePairAcc dfm_moe_w4_pair_quad_sym(
 }
 
 template <typename T, uint LANES_PER_ROW>
-static inline float dfm_moe_dot_w4g64_row(
+__attribute__((always_inline)) static inline float dfm_moe_dot_w4g64_row(
     const device T *x_row,
     const device uint4 *w4,
     const device T *s_r,
@@ -286,7 +286,7 @@ static inline void dfm_gather_qmm_dec_lanes(
 }
 
 template <typename T>
-static void dfm_gather_qmm_w4g64_dec_impl(
+__attribute__((always_inline)) static inline void dfm_gather_qmm_w4g64_dec_impl(
     const device T *x,
     const device uint *w_packed,
     const device T *scales,
@@ -476,7 +476,7 @@ static inline void dfm_gather_qmm_glu_lanes(
 }
 
 template <typename T>
-static void dfm_gather_qmm_w4g64_glu_impl(
+__attribute__((always_inline)) static inline void dfm_gather_qmm_w4g64_glu_impl(
     const device T *x,
     const device uint *gate_w,
     const device T *gate_s,
@@ -624,7 +624,7 @@ static inline void dfm_gather_qmm_combine_lanes(
 }
 
 template <typename T, bool INPLACE>
-static void dfm_gather_qmm_w4g64_combine_impl(
+__attribute__((always_inline)) static inline void dfm_gather_qmm_w4g64_combine_impl(
     const device T *mid,
     const device uint *down_w,
     const device T *down_s,
@@ -700,7 +700,7 @@ DEFINE_GATHER_QMM_W4G64_COMBINE(f16,  half)
  * ========================================================================= */
 
 template <typename T, bool INPLACE, uint LANES_PER_ROW>
-static inline void dfm_gather_qmm_combine_shared_lanes(
+__attribute__((always_inline)) static inline void dfm_gather_qmm_combine_shared_lanes(
     const device T *mid,
     const device uint *down_w,
     const device T *down_s,
@@ -834,7 +834,7 @@ static inline void dfm_gather_qmm_combine_shared_lanes(
 }
 
 template <typename T, bool INPLACE>
-static void dfm_gather_qmm_w4g64_combine_shared_impl(
+__attribute__((always_inline)) static inline void dfm_gather_qmm_w4g64_combine_shared_impl(
     const device T *mid,
     const device uint *down_w,
     const device T *down_s,
@@ -2237,7 +2237,7 @@ DEFINE_GATHER_QMM_W4G64_EXPERT_GLU(f16,  half)
  * ========================================================================= */
 
 template <typename T, uint LANES_PER_ROW>
-static inline float dfm_moe_dot_w3_row(
+__attribute__((always_inline)) static inline float dfm_moe_dot_w3_row(
     const device T *x_row,
     const device uint *w_row,
     const device T *s_r,
@@ -2328,7 +2328,7 @@ static inline float dfm_moe_dot_w3_row(
 }
 
 template <typename T, uint LANES_PER_ROW>
-static inline float dfm_moe_dot_w6_row(
+__attribute__((always_inline)) static inline float dfm_moe_dot_w6_row(
     const device T *x_row,
     const device uint *w_row,
     const device T *s_r,
@@ -2422,7 +2422,7 @@ static inline float dfm_moe_dot_w6_row(
 }
 
 template <typename T, uint LANES_PER_ROW>
-static inline float dfm_moe_dot_w4_row(
+__attribute__((always_inline)) static inline float dfm_moe_dot_w4_row(
     const device T *x_row,
     const device uint *w_row,
     const device T *s_r,
@@ -2461,7 +2461,7 @@ static inline float dfm_moe_dot_w4_row(
 }
 
 template <typename T, uint LANES_PER_ROW>
-static inline float dfm_moe_dot_w8_row(
+__attribute__((always_inline)) static inline float dfm_moe_dot_w8_row(
     const device T *x_row,
     const device uint *w_row,
     const device T *s_r,
@@ -2568,7 +2568,7 @@ static inline void dfm_gather_qmm_w36_dec_lanes(
 }
 
 template <typename T, int BITS>
-static void dfm_gather_qmm_w36_dec_impl(
+__attribute__((always_inline)) static inline void dfm_gather_qmm_w36_dec_impl(
     const device T *x,
     const device uint *w_packed,
     const device T *scales,
@@ -2771,7 +2771,7 @@ static inline void dfm_gather_qmm_w3_glu_lanes(
 }
 
 template <typename T>
-static void dfm_gather_qmm_w3_glu_impl(
+__attribute__((always_inline)) static inline void dfm_gather_qmm_w3_glu_impl(
     const device T *x,
     const device uint *gate_w,
     const device T *gate_s,
@@ -2911,7 +2911,7 @@ static inline void dfm_gather_qmm_w3_combine_lanes(
 }
 
 template <typename T, bool INPLACE>
-static void dfm_gather_qmm_w3_combine_impl(
+__attribute__((always_inline)) static inline void dfm_gather_qmm_w3_combine_impl(
     const device T *mid,
     const device uint *down_w,
     const device T *down_s,
@@ -2984,7 +2984,7 @@ DEFINE_GATHER_QMM_W3_COMBINE(f16,  half)
 
 /* 7d. W3 Fused Zero-SMEM Decode: Routed W3 Down+Combine + Shared Down (W3/W4/W6/W8) (+ HC Inject) */
 template <typename T, bool INPLACE, uint LANES_PER_ROW>
-static inline void dfm_gather_qmm_w3_combine_shared_lanes(
+__attribute__((always_inline)) static inline void dfm_gather_qmm_w3_combine_shared_lanes(
     const device T *mid,
     const device uint *down_w,
     const device T *down_s,
@@ -3130,7 +3130,7 @@ static inline void dfm_gather_qmm_w3_combine_shared_lanes(
 }
 
 template <typename T, bool INPLACE>
-static void dfm_gather_qmm_w3_combine_shared_impl(
+__attribute__((always_inline)) static inline void dfm_gather_qmm_w3_combine_shared_impl(
     const device T *mid,
     const device uint *down_w,
     const device T *down_s,

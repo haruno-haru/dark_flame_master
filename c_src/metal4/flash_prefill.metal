@@ -674,7 +674,7 @@ static inline T dfm_prefill_apply_gate(T val, T g_raw, bool gate_native) {
 }
 
 template <typename T>
-static inline void dfm_prefill_d256_online_row(
+__attribute__((always_inline)) static inline void dfm_prefill_d256_online_row(
     const thread float s_row[8],
     thread float &m,
     thread float &l,

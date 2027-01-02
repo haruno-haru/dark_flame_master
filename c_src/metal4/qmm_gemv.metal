@@ -1584,7 +1584,7 @@ DEFINE_W4_GEMV_G64_NARROW(f16,  half)
  * ========================================================================= */
 
 template <typename T>
-static void dfm_qmm_w4_gemv_g64_swiglu_aux_impl(
+__attribute__((always_inline)) static inline void dfm_qmm_w4_gemv_g64_swiglu_aux_impl(
     const device T *x,
     const device uint *w_main,
     const device T *s_main,
@@ -1766,7 +1766,7 @@ DEFINE_W4_GEMV_G64_SWIGLU_AUX(f16,  half)
  * ========================================================================= */
 
 template <typename T, bool INPLACE>
-static void dfm_qmm_w3_gemv_impl(
+__attribute__((always_inline)) static inline void dfm_qmm_w3_gemv_impl(
     const device T *x,
     const device uint *w_packed,
     const device T *scales,
@@ -2007,7 +2007,7 @@ static void dfm_qmm_w3_gemv_impl(
 }
 
 template <typename T, bool INPLACE>
-static void dfm_qmm_w6_gemv_impl(
+__attribute__((always_inline)) static inline void dfm_qmm_w6_gemv_impl(
     const device T *x,
     const device uint *w_packed,
     const device T *scales,

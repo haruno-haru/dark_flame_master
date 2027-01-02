@@ -455,7 +455,7 @@ static inline ulong dfm_rope_cs_base(uint row, uint S, uint H, uint sb, uint ss,
 }
 
 template <typename T>
-static void dfm_qkv_rope_row(
+__attribute__((always_inline)) static inline void dfm_qkv_rope_row(
     const device T *in_buf,
     ulong in_base,
     const device T *cos_buf,
@@ -684,7 +684,7 @@ DEFINE_QKV_POST(f32,  float)
  * ========================================================================= */
 
 template <typename T>
-static void dfm_qkv_ex_norm_rope_row(
+__attribute__((always_inline)) static inline void dfm_qkv_ex_norm_rope_row(
     const device T *in_buf,
     ulong in_base,
     device T *out_buf,

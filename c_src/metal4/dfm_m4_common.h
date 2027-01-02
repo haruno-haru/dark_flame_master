@@ -763,7 +763,7 @@ static inline float4 dfm_unpack_w4_hi4(uint w, float sub_bias) {
     return dfm_unpack_w4_raw_hi4(w) - sub_bias;
 }
 
-static inline float4 dfm_w4_step_aff_exact(
+__attribute__((always_inline)) static inline float4 dfm_w4_step_aff_exact(
     uint4 wd,
     float sc,
     float bi,
@@ -796,7 +796,7 @@ static inline float4 dfm_w4_step_aff_exact(
     return acc;
 }
 
-static inline float4 dfm_w4_step_sym_exact(
+__attribute__((always_inline)) static inline float4 dfm_w4_step_sym_exact(
     uint4 wd,
     float sc,
     float4 xv0,

@@ -206,7 +206,7 @@ static void dfm_qmm_nax_impl(
                     dst_row[12] = T(f3.x); dst_row[13] = T(f3.y); dst_row[14] = T(f3.z); dst_row[15] = T(f3.w);
                 }
             } else if constexpr (BITS == 4) {
-                uint g_idx = gk / p.group_size;
+                uint g_idx = gk >> gs_shift;
                 float sc = float(scales[ulong(gn) * num_groups + g_idx]);
                 float bi = has_bias ? float(biases[ulong(gn) * num_groups + g_idx]) : 0.0f;
                 const device uint *wp = w_packed + ulong(gn) * k_words + (gk >> 3);
@@ -267,7 +267,7 @@ static void dfm_qmm_nax_impl(
                     }
                 }
             } else {
-                uint g_idx = gk / p.group_size;
+                uint g_idx = gk >> gs_shift;
                 float sc = float(scales[ulong(gn) * num_groups + g_idx]);
                 float bi = has_bias ? float(biases[ulong(gn) * num_groups + g_idx]) : 0.0f;
                 const device uint *wp = w_packed + ulong(gn) * k_words + (gk >> 2);
@@ -1529,7 +1529,7 @@ static void dfm_qmm_w4_staged64_part_impl(
 
     if (!sg_active) return;
     ulong slice_base = ulong(sk_id) * ulong(M) * ulong(N);
-    auto store_part = [&](int base_m, thread auto &cc) {
+    auto store_part = [&](int base_m, thread auto &cc) __attribute__((always_inline)) {
         int or0 = base_m + int(sc.y);
         int or1 = or0 + 8;
         #pragma clang loop unroll(full)

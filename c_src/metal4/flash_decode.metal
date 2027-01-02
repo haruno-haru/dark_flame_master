@@ -13,7 +13,7 @@ static inline float dfm_convex_blend_f32(float a, float wa, float b, float wb) {
     return fma(a, wa, b * wb);
 }
 
-static inline float4 dfm_convex_blend_f32x4(float4 a, float wa, float4 b, float wb) {
+__attribute__((always_inline)) static inline float4 dfm_convex_blend_f32x4(float4 a, float wa, float4 b, float wb) {
     float4 m = max(abs(a), abs(b));
     float mv = max(max(m.x, m.y), max(m.z, m.w));
     if (mv > 0.0f && mv < 1.0e-20f) {
@@ -848,7 +848,7 @@ static inline T dfm_apply_attn_gate(T val, T g_raw, bool gate_native) {
     return T(float(val) * gs);
 }
 
-static inline float4 dfm_fd_cblend_pair_v4(float4 x, float wx, float4 y, float wy) {
+__attribute__((always_inline)) static inline float4 dfm_fd_cblend_pair_v4(float4 x, float wx, float4 y, float wy) {
     float s = wx + wy;
     if (s == 0.0f) return x * 0.0f + y * 0.0f;
     float wa, wb;
@@ -862,7 +862,7 @@ static inline float4 dfm_fd_cblend_pair_v4(float4 x, float wx, float4 y, float w
     return dfm_convex_blend_f32x4(x, wa, y, wb);
 }
 
-static inline void dfm_fd_gqa_online_step1_v4(
+__attribute__((always_inline)) static inline void dfm_fd_gqa_online_step1_v4(
     float s,
     float4 va,
     float4 vb,
@@ -895,7 +895,7 @@ static inline void dfm_fd_gqa_online_step1_v4(
     }
 }
 
-static inline void dfm_fd_gqa_online_step4_v4(
+__attribute__((always_inline)) static inline void dfm_fd_gqa_online_step4_v4(
     float s0,
     float s1,
     float s2,
@@ -954,7 +954,7 @@ static inline void dfm_fd_gqa_online_step4_v4(
 }
 
 template <typename T>
-static inline void dfm_fd_gqa_emit_head_v4(
+__attribute__((always_inline)) static inline void dfm_fd_gqa_emit_head_v4(
     const device T *gate,
     device float *part_o,
     device float *part_ml,
@@ -1053,7 +1053,7 @@ static inline bool dfm_fd_gqa_resolve_item(
 }
 
 template <typename T, bool IS_D256, bool TWO_HEADS>
-static inline void dfm_flash_decode_gqa_vec_pass(
+__attribute__((always_inline)) static inline void dfm_flash_decode_gqa_vec_pass(
     const device T *Q,
     const device T *K,
     const device T *V,
@@ -1357,7 +1357,7 @@ static inline void dfm_flash_decode_gqa_vec_pass(
 }
 
 template <typename T>
-static inline void dfm_flash_decode_gqa_generic_pass(
+__attribute__((always_inline)) static inline void dfm_flash_decode_gqa_generic_pass(
     const device T *Q,
     const device T *K,
     const device T *V,
@@ -1521,7 +1521,7 @@ static inline void dfm_flash_decode_gqa_generic_pass(
 }
 
 template <typename T>
-static void dfm_flash_decode_gqa_impl(
+__attribute__((always_inline)) static inline void dfm_flash_decode_gqa_impl(
     const device T *Q,
     const device T *K,
     const device T *V,

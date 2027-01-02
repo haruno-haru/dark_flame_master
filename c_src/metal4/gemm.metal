@@ -457,7 +457,7 @@ kernel void dfm_m4_bf16_gemv_f32(
 }
 
 template <typename T_W, bool TRANS_B>
-static inline void dfm_bf16_gemm_f32_half_a(
+__attribute__((noinline)) static void dfm_bf16_gemm_f32_half_a(
     const device T_W *Ab,
     const device T_W *Bb,
     const device uchar *res_b,
@@ -513,7 +513,7 @@ static inline void dfm_bf16_gemm_f32_half_a(
 }
 
 template <typename T_W, bool TRANS_B>
-static inline void dfm_bf16_gemm_f32_float_a(
+__attribute__((noinline)) static void dfm_bf16_gemm_f32_float_a(
     const device float *Ab,
     const device T_W *Bb,
     const device uchar *res_b,

@@ -175,7 +175,7 @@ else
   M4_CONFIG_FORCE_DEP :=
 endif
 
-.PHONY: all clean test-c-validate test-c-nif-sanitizers .m4_config_force
+.PHONY: all clean lint-metal4-air test-c-validate test-c-nif-sanitizers .m4_config_force
 
 .m4_config_force:
 	@:
@@ -231,6 +231,9 @@ $(NIF_SO): $(SRC) $(NIF_INCS) $(HEADERS) $(M4_CONFIG_STAMP) $(M4_CONFIG_FORCE_DE
 endif
 
 HOST_CC ?= $(if $(CROSS_PREFIX),cc,$(CC))
+
+lint-metal4-air:
+	@python3 scripts/check_metal4_air.py --verbose
 
 test-c-validate: c_src/dfm_metal4_bridge.h $(M4_VALIDATE_INC) test/c_src/dfm_metal4_validate_test.c
 	@set -eu; \

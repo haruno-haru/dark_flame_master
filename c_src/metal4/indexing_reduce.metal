@@ -975,7 +975,7 @@ static inline uint dfm_rtk_bucket11_elem(const device uchar *in, ulong pos, uint
     return dfm_rtk_ordered_f32(reinterpret_cast<const device float *>(in)[pos]) >> 21u;
 }
 
-static inline uint4 dfm_rtk_bucket11_vec4(const device uchar *in, ulong pos4, uint dtype) {
+__attribute__((always_inline)) static inline uint4 dfm_rtk_bucket11_vec4(const device uchar *in, ulong pos4, uint dtype) {
     if (dtype == 0u) {
         ushort4 u = reinterpret_cast<const device ushort4 *>(in)[pos4];
         return uint4(
@@ -1010,7 +1010,7 @@ static inline uint dfm_rtk_next_pow2_min64(uint v) {
     return 512u;
 }
 
-static inline void dfm_rtk_bitonic_desc(
+__attribute__((always_inline)) static inline void dfm_rtk_bitonic_desc(
     threadgroup float *vals,
     threadgroup int *idxs,
     uint n,
@@ -1039,7 +1039,7 @@ static inline void dfm_rtk_bitonic_desc(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-static inline void dfm_rtk_stream_flush(
+__attribute__((always_inline)) static inline void dfm_rtk_stream_flush(
     threadgroup float *sm_v,
     threadgroup int *sm_i,
     threadgroup atomic_uint &sm_cnt,
