@@ -13,6 +13,8 @@ defmodule DarkFlameMaster.Speculative.Shortlist do
   memory bandwidth by `~75%` or more on large vocabularies (`V >= 100K`).
   """
 
+  alias DarkFlameMaster.QuantizedWeight
+
   @enforce_keys [
     :vocab_size,
     :active_ids,
@@ -229,10 +231,11 @@ defmodule DarkFlameMaster.Speculative.Shortlist do
   end
 
   @doc """
-  Gathers the active shortlist rows `{S, ...}` from a full-vocabulary tensor `{V, ...}`
-  along axis `0`.
+  Gathers the active shortlist rows `{S, ...}` from a full-vocabulary tensor or
+  `DarkFlameMaster.QuantizedWeight` `{V, ...}` along axis `0`.
   """
-  @spec gather_rows(Nx.Tensor.t(), t()) :: Nx.Tensor.t()
+  @spec gather_rows(Nx.Tensor.t() | QuantizedWeight.t(), t()) ::
+          Nx.Tensor.t() | QuantizedWeight.t()
   def gather_rows(%Nx.Tensor{} = matrix, %__MODULE__{vocab_size: vocab_size} = shortlist) do
     if tuple_size(matrix.shape) < 1 or elem(matrix.shape, 0) != vocab_size do
       raise ArgumentError,
@@ -240,6 +243,26 @@ defmodule DarkFlameMaster.Speculative.Shortlist do
     end
 
     Nx.take(matrix, to_index_tensor(shortlist, :s32), axis: 0)
+  end
+
+  def gather_rows(%QuantizedWeight{} = qw, %__MODULE__{vocab_size: vocab_size} = shortlist) do
+    if tuple_size(qw.shape) < 1 or elem(qw.shape, 0) != vocab_size do
+      raise ArgumentError,
+            "Shortlist.gather_rows/2 expected axis 0 size #{vocab_size}, got shape #{inspect(qw.shape)}"
+    end
+
+    idx = to_index_tensor(shortlist, :s32)
+    packed = Nx.take(qw.packed, idx, axis: 0)
+    scales = Nx.take(qw.scales, idx, axis: 0)
+    biases = if qw.biases != nil, do: Nx.take(qw.biases, idx, axis: 0), else: nil
+
+    %{
+      qw
+      | packed: packed,
+        scales: scales,
+        biases: biases,
+        shape: put_elem(qw.shape, 0, shortlist.size)
+    }
   end
 
   @doc """

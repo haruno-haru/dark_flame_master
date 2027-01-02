@@ -27,7 +27,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Transformer do
   draft-ahead cache misses leave parent KV untouched).
   """
 
-  alias DarkFlameMaster.{Attention, Backend, GPU, NN}
+  alias DarkFlameMaster.{Attention, Backend, GPU, NN, Quantization, QuantizedWeight}
   alias DarkFlameMaster.Speculative.{NeuralDrafter, Shortlist}
 
   @default_eps 1.0e-6
@@ -90,7 +90,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Transformer do
           config: config(),
           weights: map(),
           shortlist: Shortlist.t() | nil,
-          effective_lm_head: Nx.Tensor.t(),
+          effective_lm_head: Nx.Tensor.t() | QuantizedWeight.t(),
           backend: term(),
           step_fn: function(),
           commit_inplace_fn: function(),
@@ -390,9 +390,9 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Transformer do
       |> Enum.reduce({h0, []}, fn {lw, {ck, cv}, {dk, dv}}, {h, d_acc} ->
         h_norm = NN.rms_norm_ex(h, lw.attn_norm, eps: cfg.eps)
 
-        q = Nx.dot(h_norm, [1], lw.w_q, [1]) |> Nx.reshape({1, 1, h_q, dh})
-        k = Nx.dot(h_norm, [1], lw.w_k, [1]) |> Nx.reshape({1, 1, h_kv, dh})
-        v = Nx.dot(h_norm, [1], lw.w_v, [1]) |> Nx.reshape({1, 1, h_kv, dh})
+        q = linear_proj(h_norm, lw.w_q) |> Nx.reshape({1, 1, h_q, dh})
+        k = linear_proj(h_norm, lw.w_k) |> Nx.reshape({1, 1, h_kv, dh})
+        v = linear_proj(h_norm, lw.w_v) |> Nx.reshape({1, 1, h_kv, dh})
 
         # Overlay branch-private deltas onto a scratch view of read-only committed_kv.
         kc_work = Nx.put_slice(ck, [0, base_pos, 0, 0], dk)
@@ -414,14 +414,14 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Transformer do
             kv_layout: :bshd
           )
 
-        h1 = Nx.add(h, Nx.dot(Nx.reshape(attn_y, {1, h_q * dh}), [1], lw.w_o, [1]))
+        h1 = Nx.add(h, linear_proj(Nx.reshape(attn_y, {1, h_q * dh}), lw.w_o))
 
         h1_norm = NN.rms_norm_ex(h1, lw.mlp_norm, eps: cfg.eps)
-        gate_up = Nx.dot(h1_norm, [1], lw.w_gate_up, [1])
+        gate_up = linear_proj(h1_norm, lw.w_gate_up)
         gate = Nx.slice_along_axis(gate_up, 0, cfg.intermediate_size, axis: 1)
         up = Nx.slice_along_axis(gate_up, cfg.intermediate_size, cfg.intermediate_size, axis: 1)
         mlp_mid = Nx.multiply(Nx.multiply(gate, Nx.sigmoid(gate)), up)
-        h2 = Nx.add(h1, Nx.dot(mlp_mid, [1], lw.w_down, [1]))
+        h2 = Nx.add(h1, linear_proj(mlp_mid, lw.w_down))
 
         # Extract the newly written rotated K/V slot at `pos` into next branch delta.
         pos_1d = Nx.reshape(pos, {1})
@@ -445,7 +445,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Transformer do
       end)
 
     h_final = NN.rms_norm_ex(h_out, w.final_norm, eps: cfg.eps)
-    logits = Nx.dot(h_final, [1], w.lm_head, [1]) |> Nx.as_type(:f32)
+    logits = linear_proj(h_final, w.lm_head) |> Nx.as_type(:f32)
     {top_vals, top_idx} = Nx.top_k(logits, k: cfg.top_k)
 
     {
@@ -454,6 +454,9 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Transformer do
       next_deltas_rev |> Enum.reverse() |> List.to_tuple()
     }
   end
+
+  defp linear_proj(x, %QuantizedWeight{} = qw), do: Quantization.matmul(x, qw)
+  defp linear_proj(x, %Nx.Tensor{} = w), do: Nx.dot(x, [1], w, [1])
 
   ## Runtime Execution Helpers
 
@@ -662,15 +665,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Transformer do
         if Map.has_key?(lw, :w_gate_up) do
           lw
         else
-          w_gu =
-            Nx.concatenate(
-              [
-                Nx.backend_copy(lw.w_gate, Nx.BinaryBackend),
-                Nx.backend_copy(lw.w_up, Nx.BinaryBackend)
-              ],
-              axis: 0
-            )
-            |> transfer_if_gpu(backend)
+          w_gu = concat_gate_up_rows(lw.w_gate, lw.w_up, backend)
 
           lw
           |> Map.drop([:w_gate, :w_up])
@@ -679,6 +674,63 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Transformer do
       end)
 
     %{weights | layers: norm_layers}
+  end
+
+  defp concat_gate_up_rows(%QuantizedWeight{} = wg, %QuantizedWeight{} = wu, backend) do
+    unless wg.bits == wu.bits and wg.group_size == wu.group_size and wg.mode == wu.mode and
+             wg.type == wu.type and elem(wg.shape, 1) == elem(wu.shape, 1) do
+      raise ArgumentError,
+            "NeuralDrafter.Transformer w_gate and w_up QuantizedWeight configs must match"
+    end
+
+    packed =
+      Nx.concatenate(
+        [
+          Nx.backend_copy(wg.packed, Nx.BinaryBackend),
+          Nx.backend_copy(wu.packed, Nx.BinaryBackend)
+        ],
+        axis: 0
+      )
+      |> transfer_if_gpu(backend)
+
+    scales =
+      Nx.concatenate(
+        [
+          Nx.backend_copy(wg.scales, Nx.BinaryBackend),
+          Nx.backend_copy(wu.scales, Nx.BinaryBackend)
+        ],
+        axis: 0
+      )
+      |> transfer_if_gpu(backend)
+
+    biases =
+      if wg.biases != nil do
+        Nx.concatenate(
+          [
+            Nx.backend_copy(wg.biases, Nx.BinaryBackend),
+            Nx.backend_copy(wu.biases, Nx.BinaryBackend)
+          ],
+          axis: 0
+        )
+        |> transfer_if_gpu(backend)
+      else
+        nil
+      end
+
+    {ng, k} = wg.shape
+    {nu, _} = wu.shape
+    %{wg | packed: packed, scales: scales, biases: biases, shape: {ng + nu, k}}
+  end
+
+  defp concat_gate_up_rows(%Nx.Tensor{} = wg, %Nx.Tensor{} = wu, backend) do
+    Nx.concatenate(
+      [
+        Nx.backend_copy(wg, Nx.BinaryBackend),
+        Nx.backend_copy(wu, Nx.BinaryBackend)
+      ],
+      axis: 0
+    )
+    |> transfer_if_gpu(backend)
   end
 
   defp weights_to_template(weights, effective_lm_head) do

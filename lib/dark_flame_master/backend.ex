@@ -715,6 +715,37 @@ defmodule DarkFlameMaster.Backend do
     run_eager_cumulative_scan(:max, axis, rev, spec, output, tensor, fun)
   end
 
+  def block(%Nx.Block.TopK{k: k} = spec, {%T{} = val_out, %T{} = idx_out}, [tensor], fun) do
+    {device, _device_id} = target = infer_target([tensor])
+    rank = tuple_size(tensor.shape)
+    max_k = if device == :gpu and Metal4Plan.bridge_enabled?(), do: 64, else: 32
+
+    if device == :gpu and is_integer(k) and k >= 1 and k <= max_k and rank >= 1 and
+         tensor.type in [{:bf, 16}, {:f, 16}, {:f, 32}] and val_out.type == tensor.type and
+         idx_out.type == {:s, 32} do
+      cols = elem(tensor.shape, rank - 1)
+      total = Types.shape_size(tensor.shape)
+      rows = if cols > 0, do: div(total, cols), else: 0
+
+      if rows >= 1 and cols >= k and (k <= 32 or rows <= 4096) do
+        {vals_2d, idxs_2d} =
+          run_eager_plan(
+            {:top_k_2d, tensor.type, k},
+            [view_tensor(tensor, {rows, cols})],
+            target
+          )
+
+        {wrap_out(val_out, vals_2d.data), wrap_out(idx_out, idxs_2d.data)}
+      else
+        safe_args = clear_donatable_deep([tensor])
+        apply(fun, [spec | safe_args]) |> clear_donatable_deep()
+      end
+    else
+      safe_args = clear_donatable_deep([tensor])
+      apply(fun, [spec | safe_args]) |> clear_donatable_deep()
+    end
+  end
+
   def block(%Nx.Block.AllClose{} = spec, _output, [a, b], fun) do
     {device, device_id} = infer_target([a, b])
 
@@ -2289,6 +2320,11 @@ defmodule DarkFlameMaster.Backend do
     end
 
     {fun, [DarkFlameMaster.dyn({:o, :r, :i}, in_type)]}
+  end
+
+  defp eager_spec_definition({:top_k_2d, type, k}) do
+    fun = fn x -> Nx.top_k(x, k: k) end
+    {fun, [DarkFlameMaster.dyn({:r, :c}, type)]}
   end
 
   defp eager_spec_definition({:sort_3d, op, in_type, out_type, direction, stable}) do

@@ -27,6 +27,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter do
       speculative forks or cache entries.
   """
 
+  alias DarkFlameMaster.{Quantization, QuantizedWeight}
   alias DarkFlameMaster.Speculative.{Shortlist, VerifyTree}
 
   @type continuation :: {[non_neg_integer()], non_neg_integer()}
@@ -193,6 +194,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
 
   @behaviour DarkFlameMaster.Speculative.NeuralDrafter
 
+  alias DarkFlameMaster.{Quantization, QuantizedWeight}
   alias DarkFlameMaster.Speculative.{Shortlist, VerifyTree}
 
   @default_max_nodes 16
@@ -264,9 +266,9 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
           step_fn: (term(), non_neg_integer() -> step_return()),
           model_state: term(),
           vocab_size: pos_integer(),
-          lm_head: Nx.Tensor.t() | nil,
+          lm_head: Nx.Tensor.t() | QuantizedWeight.t() | nil,
           shortlist: Shortlist.t() | nil,
-          short_lm_head: Nx.Tensor.t() | nil,
+          short_lm_head: Nx.Tensor.t() | QuantizedWeight.t() | nil,
           snapshot_fn: (term() -> term()) | nil,
           restore_fn: (term(), term() -> term()) | nil,
           release_fn: (term() -> term()) | nil,
@@ -364,9 +366,10 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
     shortlist = opts[:shortlist]
 
     if lm_head != nil do
-      unless match?(%Nx.Tensor{shape: {_, _}}, lm_head) do
+      unless match?(%Nx.Tensor{shape: {_, _}}, lm_head) or
+               match?(%QuantizedWeight{shape: {_, _}}, lm_head) do
         raise ArgumentError,
-              "NeuralDrafter.Model.new/1 :lm_head must be a 2D {V, H} Nx.Tensor, got #{inspect(lm_head)}"
+              "NeuralDrafter.Model.new/1 :lm_head must be a 2D {V, H} Nx.Tensor or QuantizedWeight, got #{inspect(lm_head)}"
       end
     end
 
@@ -1011,7 +1014,10 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
         other -> raise ArgumentError, "unexpected draft hidden shape #{inspect(other)}"
       end
 
-    Nx.dot(h_vec, [0], head, [1])
+    case head do
+      %QuantizedWeight{} = qw -> Quantization.matmul(h_vec, qw)
+      %Nx.Tensor{} = w -> Nx.dot(h_vec, [0], w, [1])
+    end
   end
 
   defp expected_dist_len(%__MODULE__{shortlist: %Shortlist{size: s}}), do: s
@@ -1235,6 +1241,7 @@ defmodule DarkFlameMaster.Speculative.NeuralDrafter.Model do
 
   defp resolve_vocab_size!(v, _lm_head, _shortlist) when is_integer(v) and v >= 1, do: v
   defp resolve_vocab_size!(nil, %Nx.Tensor{shape: {v, _}}, _sl), do: v
+  defp resolve_vocab_size!(nil, %QuantizedWeight{shape: {v, _}}, _sl), do: v
   defp resolve_vocab_size!(nil, nil, %Shortlist{vocab_size: v}), do: v
 
   defp resolve_vocab_size!(other, _lm_head, _sl) do
