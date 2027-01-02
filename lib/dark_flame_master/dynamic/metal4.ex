@@ -659,6 +659,10 @@ defmodule DarkFlameMaster.Dynamic.Metal4 do
             raise ArgumentError,
                   "GPU tensor device mismatch when executing kernel compiled for device #{device_id}"
 
+          {:error, :readonly_input_mutated} ->
+            raise RuntimeError,
+                  "Metal 4 read-only input verification failed: a GPU kernel mutated a read-only input buffer (DFM_M4_VERIFY_READONLY=1)"
+
           {:error, {:kernel_error, -5} = reason} ->
             raise RuntimeError,
                   "Metal 4 GPU execution failed (#{inspect(reason)}); call DarkFlameMaster.GPU.reset_metal4_stream/1 to recover a faulted stream"

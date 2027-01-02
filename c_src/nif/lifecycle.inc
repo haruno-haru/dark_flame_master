@@ -231,6 +231,7 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.host_to_discrete_copy_required = enif_make_atom(env, "host_to_discrete_copy_required");
     g_atoms.metal4_unsupported = enif_make_atom(env, "metal4_unsupported");
     g_atoms.metal4_bounds_error = enif_make_atom(env, "metal4_bounds_error");
+    g_atoms.readonly_input_mutated = enif_make_atom(env, "readonly_input_mutated");
     g_atoms.desc_invalid = enif_make_atom(env, "desc_invalid");
     g_atoms.metal4_unavailable = enif_make_atom(env, "metal4_unavailable");
     g_atoms.compile = enif_make_atom(env, "compile");

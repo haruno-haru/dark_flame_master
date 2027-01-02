@@ -123,6 +123,7 @@ struct DfmM4Ctx {
     uint32_t gpu_core_count;
     uint64_t null_gpu_addr;
     int shader_validation;
+    int verify_readonly;
     uint64_t registry_id;
     char device_name[128];
     char gpu_arch[64];

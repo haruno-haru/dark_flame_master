@@ -682,6 +682,8 @@ static void dfm_gpu_exec_metal4_job(
             reply_val = make_error_tagged(reply_env, g_atoms.kernel_error, enif_make_int(reply_env, enter_rc));
         } else if (scratch_sync_err != 0) {
             reply_val = make_error_tagged(reply_env, g_atoms.kernel_error, enif_make_int(reply_env, scratch_sync_err));
+        } else if (m4_rc == DFM_M4_E_READONLY_MUTATED) {
+            reply_val = enif_make_tuple2(reply_env, g_atoms.error, g_atoms.readonly_input_mutated);
         } else if (m4_rc != DFM_M4_OK) {
             reply_val = make_error_tagged(reply_env, g_atoms.kernel_error, enif_make_int(reply_env, -m4_rc));
         } else {

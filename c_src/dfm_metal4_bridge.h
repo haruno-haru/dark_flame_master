@@ -51,6 +51,7 @@ extern "C" {
 #define DFM_M4_E_BOUNDS              2
 #define DFM_M4_E_ENCODE              4
 #define DFM_M4_E_GPU                 5
+#define DFM_M4_E_READONLY_MUTATED    6
 
 /* Buffer binding spaces inside DfmM4Arg.space. */
 #define DFM_M4_SPACE_NULL            0u

@@ -67,6 +67,10 @@ typedef struct DfmM4Residency {
 #include "dfm_metal4_plan_validate.inc"
 #undef DFM_M4_VALIDATE_INCLUDED
 
+#define DFM_M4_READONLY_VERIFY_INCLUDED 1
+#include "metal4_bridge/readonly_verify.inc"
+#undef DFM_M4_READONLY_VERIFY_INCLUDED
+
 typedef struct {
     const void *buf;
     uint64_t lo;
@@ -197,6 +201,46 @@ static inline float dfm_f16_to_f32(uint16_t h) {
 static int dfm_m4_env_disabled(void) {
     const char *env = getenv("DFM_METAL4");
     return (env != NULL && strcmp(env, "0") == 0);
+}
+
+static int dfm_m4_env_verify_readonly(void) {
+    const char *env = getenv("DFM_M4_VERIFY_READONLY");
+    return (env != NULL && strcmp(env, "1") == 0) ? 1 : 0;
+}
+
+static const uint8_t *dfm_m4_ro_mtl_contents(
+    const void *mtl_buf,
+    uint64_t *out_buf_len,
+    void *user_ctx
+) {
+    (void)user_ctx;
+    if (out_buf_len) *out_buf_len = 0u;
+    if (mtl_buf == NULL) return NULL;
+    __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)mtl_buf;
+    if ([buf storageMode] != MTLStorageModeShared) return NULL;
+    const void *ptr = [buf contents];
+    if (ptr == NULL) return NULL;
+    if (out_buf_len) *out_buf_len = (uint64_t)[buf length];
+    return (const uint8_t *)ptr;
+}
+
+static int32_t dfm_m4_ro_check_and_log(const DfmM4RoSnapshot *snap) {
+    DfmM4RoMismatch mm;
+    memset(&mm, 0, sizeof(mm));
+    int32_t rc = dfm_m4_ro_verify_after(snap, &mm);
+    if (rc == DFM_M4_E_READONLY_MUTATED) {
+        fprintf(
+            stderr,
+            "[dfm_m4_verify_readonly] read-only input span mutated: slot=%u, offset=%llu, len=%llu, before=0x%016llx, after=0x%016llx\n",
+            (unsigned)mm.input_slot,
+            (unsigned long long)mm.abs_offset,
+            (unsigned long long)mm.length,
+            (unsigned long long)mm.hash_before,
+            (unsigned long long)mm.hash_after
+        );
+        fflush(stderr);
+    }
+    return rc;
 }
 
 /* Returns -1 for automatic per-plan mode, 0 for forced serial, 1/2 for forced concurrent. */
@@ -1084,6 +1128,7 @@ DfmM4Ctx *dfm_m4_ctx_create(
                 ? DFM_M4_API_METAL4
                 : DFM_M4_API_METAL3;
         ctx->shader_validation = dfm_m4_detect_shader_validation(dev);
+        ctx->verify_readonly = dfm_m4_env_verify_readonly();
         ctx->registry_id = dev.registryID;
         snprintf(ctx->device_name, sizeof(ctx->device_name), "%s", dev_name_c);
         dfm_m4_read_gpu_arch(dev, ctx->gpu_arch, sizeof(ctx->gpu_arch));
@@ -2347,6 +2392,32 @@ int32_t dfm_m4_stream_exec(
 
         dfm_m4_residency_heartbeat(ctx, enc_t0);
 
+        int verify_ro = __builtin_expect(ctx->verify_readonly, 0) ? 1 : 0;
+        int eff_do_sync = verify_ro ? 1 : do_sync;
+        DfmM4RoSnapshot ro_snap;
+        if (__builtin_expect(verify_ro, 0)) {
+            uint64_t wt0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            int32_t pre_sync_rc = dfm_m4_stream_sync(st, out_completed_seq);
+            uint64_t wt1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (wt1 > wt0) wait_ns += (wt1 - wt0);
+            if (pre_sync_rc != DFM_M4_OK) {
+                return pre_sync_rc;
+            }
+            dfm_m4_ro_snapshot_init(&ro_snap);
+            int32_t snap_rc = dfm_m4_ro_snapshot_plan(
+                &ro_snap, ctx, &hdr, cmd_bytes,
+                inputs, num_inputs, outputs, num_outputs, &eff_scratch,
+                jit_kernels, num_jit_kernels,
+                dfm_m4_ro_mtl_contents, NULL
+            );
+            if (snap_rc != DFM_M4_OK) {
+                dfm_m4_ro_snapshot_destroy(&ro_snap);
+                return snap_rc;
+            }
+        }
+
+        int32_t exec_rc = DFM_M4_OK;
+
         if (dfm_m4_stream_has_open_cb(st) &&
             st->open_dispatches > 0 &&
             st->open_dispatches + active_cmds > DFM_M4_MAX_DISPATCHES_PER_CB) {
@@ -2355,7 +2426,8 @@ int32_t dfm_m4_stream_exec(
             uint64_t wt1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (wt1 > wt0) wait_ns += (wt1 - wt0);
             if (frc != DFM_M4_OK) {
-                return frc;
+                exec_rc = frc;
+                goto finish_exec;
             }
         }
 
@@ -2365,12 +2437,13 @@ int32_t dfm_m4_stream_exec(
             : (((hdr.flags & DFM_M4_PLAN_FLAG_CONCURRENT) != 0u) ? 1 : 0);
 
         if (st->m4_q != NULL) {
-            return dfm_m4_q4_exec_encode(
+            exec_rc = dfm_m4_q4_exec_encode(
                 st, &hdr, cmd_bytes, active_cmds, has_jit, want_conc,
                 inputs, num_inputs, outputs, num_outputs, &eff_scratch,
-                jit_kernels, num_jit_kernels, exec_seq, do_sync, enc_t0, &wait_ns,
+                jit_kernels, num_jit_kernels, exec_seq, eff_do_sync, enc_t0, &wait_ns,
                 out_did_encode, out_completed_seq
             );
+            goto finish_exec;
         }
 
         /* Allocate worker-private PSO hold set strictly BEFORE opening CB or setting out_did_encode. */
@@ -2378,7 +2451,8 @@ int32_t dfm_m4_stream_exec(
         if (has_jit && st->open_jit_hold == NULL) {
             new_jit_hold = CFSetCreateMutable(kCFAllocatorDefault, 0, &kCFTypeSetCallBacks);
             if (new_jit_hold == NULL) {
-                return DFM_M4_E_ENCODE;
+                exec_rc = DFM_M4_E_ENCODE;
+                goto finish_exec;
             }
         }
 
@@ -2394,13 +2468,15 @@ int32_t dfm_m4_stream_exec(
             }
             if (st->first_failed_seq != 0u) {
                 if (new_jit_hold != NULL) CFRelease(new_jit_hold);
-                return DFM_M4_E_GPU;
+                exec_rc = DFM_M4_E_GPU;
+                goto finish_exec;
             }
             __unsafe_unretained id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)st->queue;
             id<MTLCommandBuffer> cb = [q commandBuffer];
             if (cb == nil) {
                 if (new_jit_hold != NULL) CFRelease(new_jit_hold);
-                return DFM_M4_E_ENCODE;
+                exec_rc = DFM_M4_E_ENCODE;
+                goto finish_exec;
             }
             id<MTLComputeCommandEncoder> enc =
                 [cb computeCommandEncoderWithDispatchType:(want_conc != 0
@@ -2408,7 +2484,8 @@ int32_t dfm_m4_stream_exec(
                     : MTLDispatchTypeSerial)];
             if (enc == nil) {
                 if (new_jit_hold != NULL) CFRelease(new_jit_hold);
-                return DFM_M4_E_ENCODE;
+                exec_rc = DFM_M4_E_ENCODE;
+                goto finish_exec;
             }
             st->open_cb = (void *)CFBridgingRetain(cb);
             st->open_enc = (void *)CFBridgingRetain(enc);
@@ -2435,7 +2512,8 @@ int32_t dfm_m4_stream_exec(
             if (enc == nil) {
                 if (new_jit_hold != NULL) CFRelease(new_jit_hold);
                 (void)dfm_m4_stream_flush(st, out_completed_seq);
-                return DFM_M4_E_ENCODE;
+                exec_rc = DFM_M4_E_ENCODE;
+                goto finish_exec;
             }
             st->open_enc = (void *)CFBridgingRetain(enc);
             st->open_concurrent = want_conc;
@@ -2620,15 +2698,24 @@ int32_t dfm_m4_stream_exec(
             }
         }
 
-        if (do_sync) {
-            return dfm_m4_stream_sync(st, out_completed_seq);
+        if (eff_do_sync) {
+            exec_rc = dfm_m4_stream_sync(st, out_completed_seq);
+        } else if ((hdr.flags & DFM_M4_PLAN_FLAG_FLUSH) != 0 ||
+                   st->open_dispatches >= DFM_M4_MAX_DISPATCHES_PER_CB) {
+            exec_rc = dfm_m4_stream_flush(st, out_completed_seq);
+        } else {
+            if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
+            exec_rc = DFM_M4_OK;
         }
-        if ((hdr.flags & DFM_M4_PLAN_FLAG_FLUSH) != 0 ||
-            st->open_dispatches >= DFM_M4_MAX_DISPATCHES_PER_CB) {
-            return dfm_m4_stream_flush(st, out_completed_seq);
+
+    finish_exec:
+        if (__builtin_expect(verify_ro, 0)) {
+            if (exec_rc == DFM_M4_OK) {
+                exec_rc = dfm_m4_ro_check_and_log(&ro_snap);
+            }
+            dfm_m4_ro_snapshot_destroy(&ro_snap);
         }
-        if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
-        return DFM_M4_OK;
+        return exec_rc;
     }
 }
 

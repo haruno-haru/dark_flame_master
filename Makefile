@@ -20,7 +20,7 @@ M4_METAL_DIR = c_src/metal4
 M4_METAL_HDR = $(M4_METAL_DIR)/dfm_m4_common.h
 M4_METAL_SRCS = $(addprefix $(M4_METAL_DIR)/,qmm_gemv.metal qmm_nax.metal mxfp4.metal gemm.metal norm_rope.metal flash_decode.metal flash_prefill.metal elementwise.metal indexing_reduce.metal recurrent.metal moe.metal)
 M4_OBJC_SRC = c_src/dfm_metal4_bridge.m
-M4_BRIDGE_INC = c_src/metal4_bridge/mtl4_queue.inc
+M4_BRIDGE_INC = c_src/metal4_bridge/mtl4_queue.inc c_src/metal4_bridge/readonly_verify.inc
 M4_VALIDATE_DIR = c_src/metal4_validate
 M4_VALIDATE_INC = c_src/dfm_metal4_plan_validate.inc $(addprefix $(M4_VALIDATE_DIR)/,kernel_names.inc kernel_meta.inc ranges.inc params_gemm_quant.inc params_attention.inc params_kv_qkv.inc params_moe.inc params_norm_recurrence.inc params_elementwise.inc jit_validate.inc)
 M4_AIRS = $(patsubst $(M4_METAL_DIR)/%.metal,$(M4_BUILD_DIR)/%.air,$(M4_METAL_SRCS))
@@ -235,7 +235,7 @@ HOST_CC ?= $(if $(CROSS_PREFIX),cc,$(CC))
 lint-metal4-air:
 	@python3 scripts/check_metal4_air.py --verbose
 
-test-c-validate: c_src/dfm_metal4_bridge.h $(M4_VALIDATE_INC) test/c_src/dfm_metal4_validate_test.c
+test-c-validate: c_src/dfm_metal4_bridge.h $(M4_VALIDATE_INC) c_src/metal4_bridge/readonly_verify.inc test/c_src/dfm_metal4_validate_test.c test/c_src/dfm_metal4_readonly_verify_test.c
 	@set -eu; \
 	tmp=$$(mktemp -d /tmp/dfm_m4_val.XXXXXX); \
 	trap 'rm -rf "$$tmp"' EXIT; \
@@ -251,9 +251,14 @@ test-c-validate: c_src/dfm_metal4_bridge.h $(M4_VALIDATE_INC) test/c_src/dfm_met
 	run_cc -std=c11 -Wall -Wextra -Werror -I. \
 	  -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 	  test/c_src/dfm_metal4_validate_test.c -o "$$tmp/dfm_m4_validate_asan"; \
-	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$tmp/dfm_m4_validate_asan"
+	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$tmp/dfm_m4_validate_asan"; \
+	echo "==> Pure-C11 Metal 4 read-only input span verifier (ASan+UBSan)"; \
+	run_cc -std=c11 -Wall -Wextra -Werror -I. \
+	  -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+	  test/c_src/dfm_metal4_readonly_verify_test.c -o "$$tmp/dfm_m4_ro_verify_asan"; \
+	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$tmp/dfm_m4_ro_verify_asan"
 
-test-c-nif-sanitizers: $(SRC) $(NIF_INCS) $(HEADERS) $(M4_VALIDATE_INC) test/c_src/dfm_nif_safety_test.c test/c_src/dfm_metal4_validate_test.c test/c_src/erl_nif.h
+test-c-nif-sanitizers: $(SRC) $(NIF_INCS) $(HEADERS) $(M4_VALIDATE_INC) c_src/metal4_bridge/readonly_verify.inc test/c_src/dfm_nif_safety_test.c test/c_src/dfm_metal4_validate_test.c test/c_src/dfm_metal4_readonly_verify_test.c test/c_src/erl_nif.h
 	@set -eu; \
 	tmp=$$(mktemp -d /tmp/dfm_nif_san.XXXXXX); \
 	trap 'rm -rf "$$tmp"' EXIT; \
@@ -292,11 +297,15 @@ test-c-nif-sanitizers: $(SRC) $(NIF_INCS) $(HEADERS) $(M4_VALIDATE_INC) test/c_s
 	  *) \
 	    echo "  (macOS leaks not applicable; covered by LSan in ASan on Linux)" ;; \
 	esac; \
-	echo "==> [4/5] Pure-C11 Metal 4 plan validator & 20K malformed-POD fuzzer (ASan+UBSan)"; \
+	echo "==> [4/5] Pure-C11 Metal 4 plan validator, readonly verifier & 20K malformed-POD fuzzer (ASan+UBSan)"; \
 	run_cc -std=c11 -Wall -Wextra -Werror -I. \
 	  -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined \
 	  test/c_src/dfm_metal4_validate_test.c -o "$$tmp/dfm_m4_validate_asan"; \
 	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$tmp/dfm_m4_validate_asan"; \
+	run_cc -std=c11 -Wall -Wextra -Werror -I. \
+	  -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+	  test/c_src/dfm_metal4_readonly_verify_test.c -o "$$tmp/dfm_m4_ro_verify_asan"; \
+	UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$$tmp/dfm_m4_ro_verify_asan"; \
 	echo "==> [5/5] Standalone pure-C11 leaf headers (-std=c11 -Wall -Wextra -Werror)"; \
 	printf '%s\n' \
 	  '#include "c_src/dfm_dlpack_abi.h"' \

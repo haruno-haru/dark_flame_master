@@ -442,6 +442,7 @@ defmodule DarkFlameMaster.NIF do
           | {:error,
              :metal4_unsupported
              | :metal4_bounds_error
+             | :readonly_input_mutated
              | {:oom_hard | :oom_retry, non_neg_integer()}
              | :buffer_deallocated
              | :device_mismatch

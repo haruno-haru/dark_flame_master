@@ -51,6 +51,7 @@ typedef struct {
     ERL_NIF_TERM host_to_discrete_copy_required;
     ERL_NIF_TERM metal4_unsupported;
     ERL_NIF_TERM metal4_bounds_error;
+    ERL_NIF_TERM readonly_input_mutated;
     ERL_NIF_TERM desc_invalid;
     ERL_NIF_TERM metal4_unavailable;
     ERL_NIF_TERM compile;
