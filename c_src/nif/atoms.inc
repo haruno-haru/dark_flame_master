@@ -164,6 +164,10 @@ typedef struct {
     ERL_NIF_TERM k_probationary_bytes;
     ERL_NIF_TERM k_io_uring_enabled;
     ERL_NIF_TERM k_io_uring_reads;
+    ERL_NIF_TERM k_buffers;
+    ERL_NIF_TERM k_pages;
+    ERL_NIF_TERM k_bytes;
+    ERL_NIF_TERM k_skipped;
 } DfmAtoms;
 
 static DfmAtoms g_atoms;

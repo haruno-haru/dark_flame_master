@@ -12,6 +12,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
   alias DarkFlameMaster.{Donation, Dynamic, GPU, Metal4Plan}
   alias DarkFlameMaster.GPU.BufferChecks
   alias DarkFlameMaster.Metal4Plan.Inspect, as: PlanInspect
+  alias DarkFlameMaster.Quantization.Q2Shortlist
   alias DarkFlameMaster.Benchmarks.LLM.Qwen4.{ExpertOffload, Layout, PLE}
 
   ## Signature Grouping Helpers
@@ -251,13 +252,34 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
       end
 
     h1_ro_tmpl = Nx.template({1, 1, cfg.hc_dim}, :bf16)
+    lm_head_shortlist = Map.get(model, :lm_head_shortlist)
 
     lm_dec_fn =
-      DarkFlameMaster.compile(
-        fn h, fhc, lmh -> kernels.final_mixer_decode_argmax.(h, fhc, lmh, b_opts) end,
-        [h1_ro_tmpl, final_hc_tmpl, lm_head_tmpl],
-        compile_opts
-      )
+      if match?(%Q2Shortlist{}, lm_head_shortlist) do
+        shortlist_tmpl = Nx.to_template(lm_head_shortlist)
+
+        sl_opts =
+          b_opts
+          |> Keyword.put(:shortlist_top_k, Map.get(model, :lm_head_shortlist_top_k) || 64)
+          |> Keyword.put(:shortlist_force?, Map.get(model, :lm_head_shortlist_force?, false))
+
+        compiled_sl =
+          DarkFlameMaster.compile(
+            fn h, fhc, lmh, sl ->
+              kernels.final_mixer_decode_argmax_shortlist.(h, fhc, lmh, sl, sl_opts)
+            end,
+            [h1_ro_tmpl, final_hc_tmpl, lm_head_tmpl, shortlist_tmpl],
+            compile_opts
+          )
+
+        fn h, fhc, lmh -> compiled_sl.(h, fhc, lmh, lm_head_shortlist) end
+      else
+        DarkFlameMaster.compile(
+          fn h, fhc, lmh -> kernels.final_mixer_decode_argmax.(h, fhc, lmh, b_opts) end,
+          [h1_ro_tmpl, final_hc_tmpl, lm_head_tmpl],
+          compile_opts
+        )
+      end
 
     base_engine = %{
       model: model,
@@ -1390,12 +1412,31 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule do
           nil
       end
 
+    lm_head_shortlist = Map.get(model, :lm_head_shortlist)
+
     lm_audit =
-      compile_plan.(
-        :final_mixer_decode_argmax,
-        fn h, fhc, lmh -> kernels.final_mixer_decode_argmax.(h, fhc, lmh, b_opts) end,
-        [h1_tmpl, final_hc_tmpl, lm_head_tmpl]
-      )
+      if match?(%Q2Shortlist{}, lm_head_shortlist) do
+        shortlist_tmpl = Nx.to_template(lm_head_shortlist)
+
+        sl_opts =
+          b_opts
+          |> Keyword.put(:shortlist_top_k, Map.get(model, :lm_head_shortlist_top_k) || 64)
+          |> Keyword.put(:shortlist_force?, Map.get(model, :lm_head_shortlist_force?, false))
+
+        compile_plan.(
+          :final_mixer_decode_argmax_shortlist,
+          fn h, fhc, lmh, sl ->
+            kernels.final_mixer_decode_argmax_shortlist.(h, fhc, lmh, sl, sl_opts)
+          end,
+          [h1_tmpl, final_hc_tmpl, lm_head_tmpl, shortlist_tmpl]
+        )
+      else
+        compile_plan.(
+          :final_mixer_decode_argmax,
+          fn h, fhc, lmh -> kernels.final_mixer_decode_argmax.(h, fhc, lmh, b_opts) end,
+          [h1_tmpl, final_hc_tmpl, lm_head_tmpl]
+        )
+      end
 
     %{
       deltanet: List.first(dn_audits),

@@ -705,6 +705,115 @@ static void dfm_gpu_exec_job(
             break;
         }
 
+        case DFM_JOB_PREFAULT_M4: {
+            DfmGpuBuf **pbufs = job->u.prefault.bufs;
+            DfmGpuBacking **ppinned = job->u.prefault.pinned;
+            uint32_t count = job->u.prefault.count;
+            uint32_t skipped = job->u.prefault.skipped_init;
+            uint32_t touched = 0u;
+            uint64_t pages = 0u;
+            uint64_t bytes = 0u;
+            int32_t prc = DFM_M4_OK;
+
+            if (inline_env == NULL && d->m4_ctx != NULL && d->supports_host_wrap && count > 0u) {
+                if (s->m4_stream == NULL) {
+                    s->m4_stream = dfm_m4_call_stream_create(d->m4_ctx);
+                }
+                if (s->m4_stream != NULL) {
+                    if (s->inflight_q == DFM_Q_MOJO) {
+                        int32_t mrc = gpu_sync_stream(s);
+                        if (mrc != 0) {
+                            prc = -mrc;
+                        }
+                    }
+                    if (prc == DFM_M4_OK) {
+                        DfmM4BufBinding *binds =
+                            (DfmM4BufBinding *)calloc(count, sizeof(DfmM4BufBinding));
+                        if (!binds) {
+                            prc = DFM_M4_E_ENCODE;
+                        } else {
+                            uint32_t n_valid = 0u;
+                            for (uint32_t i = 0u; i < count; i++) {
+                                DfmGpuBuf *b = pbufs[i];
+                                DfmGpuBacking *bk = ppinned[i];
+                                if (b != NULL && bk != NULL &&
+                                    dfm_m4_bind_owned_region_ex(
+                                        d, bk->host_mem, bk->slab, bk->alloc_bytes, bk->host_cap,
+                                        b->nbytes,
+                                        (bk->alloc_flags & DFM_ALLOC_PERSISTENT_WEIGHT) != 0u,
+                                        &bk->m4_buf, &binds[n_valid])) {
+                                    n_valid++;
+                                } else {
+                                    skipped++;
+                                }
+                            }
+                            if (n_valid > 0u) {
+                                uint64_t m4_comp = 0u;
+                                prc = dfm_m4_call_prefault_buffers(
+                                    s->m4_stream, binds, n_valid, &pages, &bytes, &m4_comp
+                                );
+                                (void)dfm_stream_advance_m4_completed(s, m4_comp);
+                                if (prc == DFM_M4_OK) {
+                                    touched = n_valid;
+                                } else if (prc == DFM_M4_E_GPU) {
+                                    dfm_stream_mark_m4_failed(s, m4_comp + 1u);
+                                }
+                            }
+                            free(binds);
+                        }
+                    }
+                } else {
+                    skipped += count;
+                }
+            } else {
+                skipped += count;
+            }
+
+            if (ppinned != NULL) {
+                pthread_mutex_lock(&d->retire_lock);
+                for (uint32_t i = 0u; i < count; i++) {
+                    if (ppinned[i] != NULL) {
+                        backing_unref_locked(d, ppinned[i]);
+                    }
+                }
+                pthread_mutex_unlock(&d->retire_lock);
+            }
+            if (pbufs != NULL) {
+                for (uint32_t i = 0u; i < count; i++) {
+                    if (pbufs[i] != NULL) {
+                        enif_release_resource(pbufs[i]);
+                    }
+                }
+            }
+            free(pbufs);
+            free(ppinned);
+            job->u.prefault.bufs = NULL;
+            job->u.prefault.pinned = NULL;
+
+            if (prc != DFM_M4_OK) {
+                reply_val = make_error_tagged(
+                    reply_env, g_atoms.kernel_error, enif_make_int(reply_env, -prc)
+                );
+            } else {
+                ERL_NIF_TERM keys[4] = {
+                    g_atoms.k_buffers, g_atoms.k_pages, g_atoms.k_bytes, g_atoms.k_skipped
+                };
+                ERL_NIF_TERM vals[4] = {
+                    enif_make_uint(reply_env, touched),
+                    enif_make_uint64(reply_env, pages),
+                    enif_make_uint64(reply_env, bytes),
+                    enif_make_uint(reply_env, skipped)
+                };
+                ERL_NIF_TERM map;
+                if (enif_make_map_from_arrays(reply_env, keys, vals, 4, &map)) {
+                    reply_val = enif_make_tuple2(reply_env, g_atoms.ok, map);
+                } else {
+                    reply_val = make_error_binary(reply_env, "failed to construct prefault result map");
+                }
+            }
+            break;
+        }
+
         case DFM_JOB_WAIT_EVENT_M4: {
             DfmGpuEvent *ev = job->u.wait_event.event;
             uint64_t val = job->u.wait_event.value;

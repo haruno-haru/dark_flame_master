@@ -6,7 +6,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
   """
 
   alias Benchmarks.LLM.Safetensors
-  alias DarkFlameMaster.{Backend, GPU, Quantization, QuantizedWeight, TieredTable}
+  alias DarkFlameMaster.{Backend, GPU, Metal4Plan, Quantization, QuantizedWeight, TieredTable}
+  alias DarkFlameMaster.Quantization.Q2Shortlist
   alias DarkFlameMaster.Benchmarks.LLM.Qwen4.Layout
 
   @default_gpu_memory_limit 36_000_000_000
@@ -26,6 +27,15 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
     io_concurrency = Keyword.get(opts, :io_concurrency, 4)
     ple_mod = Keyword.fetch!(opts, :ple_mod)
     expert_offload_mod = Keyword.get(opts, :expert_offload_mod)
+    prefault? = Keyword.get(opts, :prefault, true)
+    shortlist_opt = Keyword.get(opts, :lm_head_shortlist, false)
+    shortlist_force? = Keyword.get(opts, :shortlist_force, false) == true
+
+    unless is_boolean(prefault?) do
+      raise ArgumentError, "prefault must be a boolean, got #{inspect(prefault?)}"
+    end
+
+    shortlist_spec = resolve_lm_head_shortlist_opt!(shortlist_opt)
 
     cfg = Layout.read_config!(model_dir)
     store = model_dir |> Safetensors.open!() |> normalize_store()
@@ -198,6 +208,62 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
           :erlang.raise(kind, reason, __STACKTRACE__)
       end
 
+    {lm_head_shortlist, shortlist_mode, shortlist_top_k, shortlist_ms, prefault_ms, prefault_stats} =
+      try do
+        {shortlist, mode, top_k, sl_ms} =
+          maybe_build_lm_head_shortlist!(
+            lm_head_qw,
+            shortlist_spec,
+            shortlist_force?,
+            device_id
+          )
+
+        try do
+          {pf_ms, pf_stats} =
+            if prefault? do
+              t_pf0 = System.monotonic_time(:microsecond)
+
+              {:ok, stats} =
+                GPU.prefault_buffers(
+                  [embed_qw, final_hc, lm_head_qw, shortlist, ple_by_layer, layers],
+                  device_id: device_id
+                )
+
+              {(System.monotonic_time(:microsecond) - t_pf0) / 1000.0, stats}
+            else
+              {0.0, nil}
+            end
+
+          {shortlist, mode, top_k, sl_ms, pf_ms, pf_stats}
+        rescue
+          e ->
+            deallocate_loaded_tensors(shortlist)
+            reraise e, __STACKTRACE__
+        catch
+          kind, reason ->
+            deallocate_loaded_tensors(shortlist)
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
+      rescue
+        e ->
+          deallocate_loaded_tensors(layers)
+          deallocate_loaded_tensors(ple_by_layer)
+          if not cfg.tie_word_embeddings, do: deallocate_loaded_tensors(lm_head_qw)
+          deallocate_loaded_tensors(final_hc)
+          deallocate_loaded_tensors(embed_qw)
+          restore_gpu_limits(orig_limits, device_id)
+          reraise e, __STACKTRACE__
+      catch
+        kind, reason ->
+          deallocate_loaded_tensors(layers)
+          deallocate_loaded_tensors(ple_by_layer)
+          if not cfg.tie_word_embeddings, do: deallocate_loaded_tensors(lm_head_qw)
+          deallocate_loaded_tensors(final_hc)
+          deallocate_loaded_tensors(embed_qw)
+          restore_gpu_limits(orig_limits, device_id)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
     {decode_weight_bytes, ple_bytes} = Layout.compute_active_decode_bytes(store, cfg, ple_store)
     t1 = System.monotonic_time(:microsecond)
 
@@ -215,11 +281,70 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
       layers: layers,
       final_hc: final_hc,
       lm_head: lm_head_qw,
+      lm_head_shortlist: lm_head_shortlist,
+      lm_head_shortlist_mode: shortlist_mode,
+      lm_head_shortlist_top_k: shortlist_top_k,
+      lm_head_shortlist_force?: shortlist_force?,
+      lm_head_shortlist_ms: shortlist_ms,
+      prefault: prefault?,
+      prefault_ms: prefault_ms,
+      prefault_stats: prefault_stats,
       weight_bytes: store.total_bytes,
       ple_bytes: ple_bytes,
       decode_weight_bytes: decode_weight_bytes,
       load_ms: (t1 - t0) / 1000.0
     }
+  end
+
+  defp resolve_lm_head_shortlist_opt!(false), do: :off
+  defp resolve_lm_head_shortlist_opt!(nil), do: :off
+  defp resolve_lm_head_shortlist_opt!(:off), do: :off
+  defp resolve_lm_head_shortlist_opt!(:q2_top64), do: {:q2, 64}
+  defp resolve_lm_head_shortlist_opt!(:q2_top32), do: {:q2, 32}
+  defp resolve_lm_head_shortlist_opt!(:auto), do: :auto
+
+  defp resolve_lm_head_shortlist_opt!(other) do
+    raise ArgumentError,
+          "lm_head_shortlist must be false, :q2_top64, :q2_top32, or :auto, got #{inspect(other)}"
+  end
+
+  defp lm_head_shortlist_eligible?(%QuantizedWeight{} = qw, force?) do
+    {vocab, k} = qw.shape
+
+    qw.bits in [4, 6] and qw.group_size == 64 and qw.mode == :affine and
+      qw.type in [{:bf, 16}, {:f, 16}] and rem(k, 64) == 0 and k >= 64 and
+      (force? or vocab >= 65_536) and Metal4Plan.bridge_enabled?()
+  end
+
+  defp lm_head_shortlist_eligible?(_, _), do: false
+
+  defp maybe_build_lm_head_shortlist!(_lm_head_qw, :off, _force?, _device_id) do
+    {nil, :off, nil, 0.0}
+  end
+
+  defp maybe_build_lm_head_shortlist!(lm_head_qw, :auto, force?, device_id) do
+    if lm_head_shortlist_eligible?(lm_head_qw, force?) do
+      build_lm_head_shortlist!(lm_head_qw, 64, :q2_top64, device_id)
+    else
+      {nil, :off, nil, 0.0}
+    end
+  end
+
+  defp maybe_build_lm_head_shortlist!(lm_head_qw, {:q2, top_k}, force?, device_id) do
+    unless lm_head_shortlist_eligible?(lm_head_qw, force?) do
+      raise ArgumentError,
+            "lm_head_shortlist requires Metal 4 and an affine 4-bit/6-bit group_size=64 :bf16/:f16 lm_head with V >= 65536 (or shortlist_force: true), got #{inspect(lm_head_qw.shape)} bits=#{inspect(lm_head_qw.bits)} g=#{inspect(lm_head_qw.group_size)} mode=#{inspect(lm_head_qw.mode)} type=#{inspect(lm_head_qw.type)}"
+    end
+
+    mode = if top_k == 32, do: :q2_top32, else: :q2_top64
+    build_lm_head_shortlist!(lm_head_qw, top_k, mode, device_id)
+  end
+
+  defp build_lm_head_shortlist!(lm_head_qw, top_k, mode, device_id) do
+    t0 = System.monotonic_time(:microsecond)
+    shortlist = Quantization.quantize_lm_head_q2_mse!(lm_head_qw, device_id: device_id)
+    ms = (System.monotonic_time(:microsecond) - t0) / 1000.0
+    {shortlist, mode, top_k, ms}
   end
 
   @doc false
@@ -1575,6 +1700,11 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
     deallocate_loaded_tensors(p)
     deallocate_loaded_tensors(s)
     deallocate_loaded_tensors(b)
+  end
+
+  def deallocate_loaded_tensors(%Q2Shortlist{w2: w2, sb2: sb2}) do
+    deallocate_loaded_tensors(w2)
+    deallocate_loaded_tensors(sb2)
   end
 
   def deallocate_loaded_tensors(tuple) when is_tuple(tuple) do

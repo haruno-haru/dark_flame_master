@@ -985,6 +985,147 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
             out_write_bytes[2] = o_req;
             break;
         }
+        case M4_FAM_PREFAULT_PAGES: {
+            M4PrefaultPagesParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            if (p.num_pages == 0u || p.pad0 != 0u || p.pad1 != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (cmd->tg[1] != 1u || cmd->tg[2] != 1u ||
+                cmd->tg[0] < 32u || cmd->tg[0] > 256u || (cmd->tg[0] % 32u) != 0u ||
+                cmd->grid[0] == 0u || cmd->grid[0] > 1024u ||
+                cmd->grid[1] != 1u || cmd->grid[2] != 1u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t last_off = 0u, buf_req = 0u;
+            if (!dfm_m4_mul_u64(p.num_pages - 1u, 16384u, &last_off) ||
+                !dfm_m4_add_u64(last_off, 1u, &buf_req) ||
+                !dfm_m4_need_buf(&rargs[0], buf_req, 1u) ||
+                !dfm_m4_need_buf(&rargs[1], 4u, 4u)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)(1u << 0);
+            out_read_bytes[0] = buf_req;
+            full_wmask |= (uint16_t)(1u << 1);
+            out_write_bytes[1] = 4u;
+            break;
+        }
+        case M4_FAM_QMM_TO_Q2_G64_MSE: {
+            M4Q2ShortlistParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            if (p.N == 0u || p.K < 64u || (p.K % 64u) != 0u ||
+                p.rows_per_sg != 0u || p.top_k != 0u || p.num_cands != 0u ||
+                p.flags != 0u || p.pad0 != 0u || p.pad1 != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (tg_total != 64u ||
+                cmd->grid[0] != dfm_m4_ceil_div_u64(p.N, 2u) ||
+                cmd->grid[1] != 1u || cmd->grid[2] != 1u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t num_groups = (uint64_t)p.K / 64u;
+            uint64_t k_words = (meta->aux0 == 6u) ? (((uint64_t)p.K * 6u) / 32u) : ((uint64_t)p.K / 8u);
+            uint64_t w_req = 0u, sb_src_req = 0u, w2_req = 0u, sb2_req = 0u;
+            if (!dfm_m4_mul3_u64(p.N, k_words, 4u, &w_req) ||
+                !dfm_m4_mul3_u64(p.N, num_groups, 2u, &sb_src_req) ||
+                !dfm_m4_mul3_u64(p.N, num_groups, 16u, &w2_req) ||
+                !dfm_m4_mul3_u64(p.N, num_groups, 4u, &sb2_req) ||
+                !dfm_m4_need_buf(&rargs[0], w_req, 4u) ||
+                !dfm_m4_need_buf(&rargs[1], sb_src_req, 2u) ||
+                !dfm_m4_need_buf(&rargs[2], sb_src_req, 2u) ||
+                !dfm_m4_need_buf(&rargs[3], w2_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[4], sb2_req, 4u)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2));
+            out_read_bytes[0] = w_req;
+            out_read_bytes[1] = sb_src_req;
+            out_read_bytes[2] = sb_src_req;
+            full_wmask |= (uint16_t)((1u << 3) | (1u << 4));
+            out_write_bytes[3] = w2_req;
+            out_write_bytes[4] = sb2_req;
+            break;
+        }
+        case M4_FAM_Q2_G64_PASS1_TOP2: {
+            M4Q2ShortlistParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            if (p.N == 0u || p.K < 64u || (p.K % 64u) != 0u ||
+                p.rows_per_sg == 0u || p.rows_per_sg > 128u ||
+                p.top_k != 0u || p.flags != 0u || p.pad0 != 0u || p.pad1 != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t rows_per_tg = (uint64_t)p.rows_per_sg * 4u;
+            uint64_t gx_need = dfm_m4_ceil_div_u64(p.N, rows_per_tg);
+            uint64_t cands_need = 0u;
+            if (tg_total != 128u ||
+                !dfm_m4_mul_u64(gx_need, 8u, &cands_need) || cands_need > UINT32_MAX ||
+                p.num_cands != cands_need ||
+                cmd->grid[0] != gx_need || cmd->grid[1] != 1u || cmd->grid[2] != 1u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t num_groups = (uint64_t)p.K / 64u;
+            uint64_t x_req = 0u, w2_req = 0u, sb2_req = 0u, cand_req = 0u;
+            if (!dfm_m4_mul_u64(p.K, 2u, &x_req) ||
+                !dfm_m4_mul3_u64(p.N, num_groups, 16u, &w2_req) ||
+                !dfm_m4_mul3_u64(p.N, num_groups, 4u, &sb2_req) ||
+                !dfm_m4_mul_u64(p.num_cands, 4u, &cand_req) ||
+                !dfm_m4_need_buf(&rargs[0], x_req, 8u) ||
+                !dfm_m4_need_buf(&rargs[1], w2_req, 16u) ||
+                !dfm_m4_need_buf(&rargs[2], sb2_req, 4u) ||
+                !dfm_m4_need_buf(&rargs[3], cand_req, 4u) ||
+                !dfm_m4_need_buf(&rargs[4], cand_req, 4u)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2));
+            out_read_bytes[0] = x_req;
+            out_read_bytes[1] = w2_req;
+            out_read_bytes[2] = sb2_req;
+            full_wmask |= (uint16_t)((1u << 3) | (1u << 4));
+            out_write_bytes[3] = cand_req;
+            out_write_bytes[4] = cand_req;
+            break;
+        }
+        case M4_FAM_Q2_PASS2_RERANK: {
+            M4Q2ShortlistParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            if (p.N == 0u || p.K < 64u || (p.K % 64u) != 0u ||
+                p.rows_per_sg != 0u || p.top_k == 0u || p.top_k > 128u ||
+                p.num_cands == 0u || (p.flags & ~3u) != 0u ||
+                p.pad0 != 0u || p.pad1 != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (tg_total != 256u ||
+                cmd->grid[0] != 1u || cmd->grid[1] != 1u || cmd->grid[2] != 1u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t num_groups = (uint64_t)p.K / 64u;
+            uint64_t k_words = (meta->aux0 == 6u) ? (((uint64_t)p.K * 6u) / 32u) : ((uint64_t)p.K / 8u);
+            uint64_t x_req = 0u, w_req = 0u, sb_req = 0u, cand_req = 0u;
+            uint64_t tok_req = ((p.flags & 1u) != 0u) ? 8u : 4u;
+            if (!dfm_m4_mul_u64(p.K, 2u, &x_req) ||
+                !dfm_m4_mul3_u64(p.N, k_words, 4u, &w_req) ||
+                !dfm_m4_mul3_u64(p.N, num_groups, 2u, &sb_req) ||
+                !dfm_m4_mul_u64(p.num_cands, 4u, &cand_req) ||
+                !dfm_m4_need_buf(&rargs[0], x_req, 8u) ||
+                !dfm_m4_need_buf(&rargs[1], w_req, 4u) ||
+                !dfm_m4_need_buf(&rargs[2], sb_req, 2u) ||
+                !dfm_m4_need_buf(&rargs[3], sb_req, 2u) ||
+                !dfm_m4_need_buf(&rargs[4], cand_req, 4u) ||
+                !dfm_m4_need_buf(&rargs[5], cand_req, 4u) ||
+                !dfm_m4_need_buf(&rargs[6], tok_req, tok_req)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5));
+            out_read_bytes[0] = x_req;
+            out_read_bytes[1] = w_req;
+            out_read_bytes[2] = sb_req;
+            out_read_bytes[3] = sb_req;
+            out_read_bytes[4] = cand_req;
+            out_read_bytes[5] = cand_req;
+            full_wmask |= (uint16_t)(1u << 6);
+            out_write_bytes[6] = tok_req;
+            break;
+        }
         default:
             return -1;
     }

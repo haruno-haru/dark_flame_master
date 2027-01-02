@@ -63,6 +63,7 @@ ALLOWED_DYNAMIC_ARRAY_ALLOCAS = {
         "[8 x float]": 6,
         "[8 x i32]": 1,
     },
+    "lm_head_shortlist.metal": {},
     "matmul2d_v2.metal": {},
     "moe.metal": {
         "[2 x <4 x float>]": 8,
@@ -117,6 +118,7 @@ ALLOWED_LOOP_DIVS = {
         "dfm_m4_put_slice_nd": 2,
         "dfm_m4_topk_select_large_f32": 1,
     },
+    "lm_head_shortlist.metal": {},
     "matmul2d_v2.metal": {
         "dfm_m4_gemm_fp8_e4m3_nt_persist": 7,
     },

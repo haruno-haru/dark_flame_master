@@ -1643,6 +1643,84 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
   end
 
   defp lower_builtin_stage(
+         :q2_lm_head_argmax,
+         %{bits: bits, top_k: top_k, rows_per_sg: rows_per_sg, round_score?: round_score?},
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       )
+       when bits in [4, 6] and is_integer(top_k) and top_k >= 1 and top_k <= 128 and
+              is_integer(rows_per_sg) and rows_per_sg >= 1 and rows_per_sg <= 128 and
+              is_boolean(round_score?) do
+    in_place = Map.get(st.spec, :in_place, [])
+
+    valid_arity? =
+      (length(st.inputs) == 6 and in_place == []) or
+        (length(st.inputs) == 7 and in_place == [{0, 6, :strict}])
+
+    with true <- valid_arity?,
+         [out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []) do
+      [x_id, w_id, s_id, b_id, w2_id, sb2_id | _rest] = st.inputs
+      x_node = Map.fetch!(all_nodes, x_id)
+      w_node = Map.fetch!(all_nodes, w_id)
+      s_node = Map.fetch!(all_nodes, s_id)
+      b_node = Map.fetch!(all_nodes, b_id)
+      w2_node = Map.fetch!(all_nodes, w2_id)
+      sb2_node = Map.fetch!(all_nodes, sb2_id)
+      out_node = Map.fetch!(all_nodes, out_id)
+
+      with true <- x_node.type in [{:bf, 16}, {:f, 16}],
+           true <- s_node.type == x_node.type and b_node.type == x_node.type,
+           true <- w_node.type == {:u, 32} and w2_node.type == {:u, 32},
+           true <- sb2_node.type == {:f, 16},
+           true <- out_node.type in [{:s, 64}, {:u, 32}] and out_node.shape == {},
+           {1, k} <- x_node.shape,
+           true <- SymDim.static_int?(k) and k >= 64 and rem(k, 64) == 0,
+           {n, k_words} <- w_node.shape,
+           true <- SymDim.static_int?(n) and n >= 1 do
+        num_groups = div(k, 64)
+        exp_k_words = if bits == 6, do: div(k * 6, 32), else: div(k, 8)
+
+        if k_words == exp_k_words and
+             s_node.shape == {n, num_groups} and
+             b_node.shape == {n, num_groups} and
+             w2_node.shape == {n, num_groups * 4} and
+             sb2_node.shape == {n, num_groups * 2} do
+          {:ops,
+           [
+             {:q2_lm_head_argmax,
+              %{
+                x_id: x_id,
+                w_id: w_id,
+                s_id: s_id,
+                b_id: b_id,
+                w2_id: w2_id,
+                sb2_id: sb2_id,
+                out_id: out_id,
+                type: x_node.type,
+                bits: bits,
+                n: n,
+                k: k,
+                top_k: top_k,
+                rows_per_sg: rows_per_sg,
+                out_is_s64?: out_node.type == {:s, 64},
+                round_score?: round_score?
+              }}
+           ]}
+        else
+          :unsupported
+        end
+      else
+        _ -> :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp lower_builtin_stage(
          :quant_gather_w4,
          %{group_size: group_size, mode: mode, zero_oob?: zero_oob?},
          st,

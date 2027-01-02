@@ -618,6 +618,40 @@ defmodule DarkFlameMaster.NIF do
   def gpu_stream_wait_event_async(_gpu_ctx, _event, _value, _stream_idx, _ref),
     do: :erlang.nif_error(:nif_not_loaded)
 
+  @spec gpu_prefault_buffers(reference(), [reference()], non_neg_integer()) ::
+          {:ok,
+           %{
+             buffers: non_neg_integer(),
+             pages: non_neg_integer(),
+             bytes: non_neg_integer(),
+             skipped: non_neg_integer()
+           }}
+          | {:error,
+             :buffer_deallocated
+             | :device_mismatch
+             | :invalid_stream
+             | {:kernel_error, integer()}
+             | binary()}
+  def gpu_prefault_buffers(gpu_ctx, buf_refs, stream_idx \\ 0)
+      when is_reference(gpu_ctx) and is_list(buf_refs) and is_integer(stream_idx) and
+             stream_idx >= 0 do
+    ref = make_ref()
+
+    case gpu_prefault_buffers_async(gpu_ctx, buf_refs, stream_idx, ref) do
+      :pending ->
+        receive do
+          {^ref, reply} -> reply
+        end
+
+      other ->
+        other
+    end
+  end
+
+  @doc false
+  def gpu_prefault_buffers_async(_gpu_ctx, _buf_refs, _stream_idx, _ref),
+    do: :erlang.nif_error(:nif_not_loaded)
+
   @spec gpu_sync(reference()) :: :ok | {:error, {:kernel_error, integer()} | :invalid_stream}
   def gpu_sync(dev_or_kernel) do
     ns = gpu_stream_count(dev_or_kernel)

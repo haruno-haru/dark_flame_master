@@ -102,6 +102,28 @@ static void dfm_job_drop_dead_caller(DfmGpuJob *job) {
                 job->u.wait_event.event = NULL;
             }
             break;
+        case DFM_JOB_PREFAULT_M4:
+            if (job->u.prefault.pinned != NULL) {
+                pthread_mutex_lock(&d->retire_lock);
+                for (uint32_t i = 0; i < job->u.prefault.count; i++) {
+                    if (job->u.prefault.pinned[i] != NULL) {
+                        backing_unref_locked(d, job->u.prefault.pinned[i]);
+                    }
+                }
+                pthread_mutex_unlock(&d->retire_lock);
+            }
+            if (job->u.prefault.bufs != NULL) {
+                for (uint32_t i = 0; i < job->u.prefault.count; i++) {
+                    if (job->u.prefault.bufs[i] != NULL) {
+                        enif_release_resource(job->u.prefault.bufs[i]);
+                    }
+                }
+            }
+            free(job->u.prefault.bufs);
+            free(job->u.prefault.pinned);
+            job->u.prefault.bufs = NULL;
+            job->u.prefault.pinned = NULL;
+            break;
         case DFM_JOB_TO_BINARY:
             if (job->u.to_bin.backing != NULL) {
                 pthread_mutex_lock(&d->retire_lock);

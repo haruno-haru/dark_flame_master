@@ -85,6 +85,10 @@ typedef struct {
     int32_t (*stream_wait_event)(
         DfmM4Stream *stream, void *mtl_event, uint64_t value, uint64_t *out_completed_seq
     );
+    int32_t (*prefault_buffers)(
+        DfmM4Stream *stream, const DfmM4BufBinding *bufs, uint32_t num_bufs,
+        uint64_t *out_pages, uint64_t *out_bytes, uint64_t *out_completed_seq
+    );
     void (*record_fallback)(void);
     void (*record_queue_switch)(void);
 } DfmM4TestOps;
@@ -326,6 +330,17 @@ static int32_t dfm_m4_call_stream_wait_event(
         ? g_dfm_m4_test_ops.stream_wait_event(st, ev, val, out_comp)
         : DFM_M4_E_UNSUPPORTED;
 }
+static int32_t dfm_m4_call_prefault_buffers(
+    DfmM4Stream *st, const DfmM4BufBinding *bufs, uint32_t num_bufs,
+    uint64_t *out_pages, uint64_t *out_bytes, uint64_t *out_comp
+) {
+    if (out_pages) *out_pages = 0u;
+    if (out_bytes) *out_bytes = 0u;
+    if (out_comp) *out_comp = 0u;
+    return (st && g_dfm_m4_test_ops.prefault_buffers)
+        ? g_dfm_m4_test_ops.prefault_buffers(st, bufs, num_bufs, out_pages, out_bytes, out_comp)
+        : DFM_M4_E_UNSUPPORTED;
+}
 #elif defined(DFM_METAL4_BRIDGE)
 #define dfm_m4_call_global_info(c, out)                 dfm_m4_global_info(c, out)
 #define dfm_m4_call_ctx_create(name, c, er, ec)         dfm_m4_ctx_create(name, c, er, ec)
@@ -364,6 +379,7 @@ static int32_t dfm_m4_call_stream_wait_event(
 #define dfm_m4_call_event_signal_host(ev, val)          dfm_m4_event_signal_host(ev, val)
 #define dfm_m4_call_event_signaled_value(ev)            dfm_m4_event_signaled_value(ev)
 #define dfm_m4_call_stream_wait_event(st, ev, val, oc)  dfm_m4_stream_wait_event(st, ev, val, oc)
+#define dfm_m4_call_prefault_buffers(st, b, n, op, ob, oc) dfm_m4_prefault_buffers(st, b, n, op, ob, oc)
 #else
 static inline void dfm_m4_call_global_info(const DfmM4Counters *counters, DfmM4Info *out) {
     memset(out, 0, sizeof(*out));
@@ -509,6 +525,16 @@ static inline int32_t dfm_m4_call_stream_wait_event(
     DfmM4Stream *s, void *ev, uint64_t val, uint64_t *oc
 ) {
     (void)s; (void)ev; (void)val;
+    if (oc) *oc = 0u;
+    return DFM_M4_E_UNSUPPORTED;
+}
+static inline int32_t dfm_m4_call_prefault_buffers(
+    DfmM4Stream *s, const DfmM4BufBinding *b, uint32_t n,
+    uint64_t *op, uint64_t *ob, uint64_t *oc
+) {
+    (void)s; (void)b; (void)n;
+    if (op) *op = 0u;
+    if (ob) *ob = 0u;
     if (oc) *oc = 0u;
     return DFM_M4_E_UNSUPPORTED;
 }

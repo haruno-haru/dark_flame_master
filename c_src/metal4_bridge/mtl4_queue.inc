@@ -414,7 +414,7 @@ static struct DfmM4QueueState *dfm_m4_q4_create(DfmM4Ctx *ctx) {
 
         MTLResidencySetDescriptor *sdesc = [[MTLResidencySetDescriptor alloc] init];
         if (sdesc == nil) return NULL;
-        sdesc.initialCapacity = DFM_M4_RING_CAP + 4u;
+        sdesc.initialCapacity = DFM_M4_RING_CAP + 8u;
         id<MTLResidencySet> srset = [dev newResidencySetWithDescriptor:sdesc error:&err];
         if (srset == nil) return NULL;
 
@@ -430,6 +430,10 @@ static struct DfmM4QueueState *dfm_m4_q4_create(DfmM4Ctx *ctx) {
         if (ctx->null_buf != NULL) {
             __unsafe_unretained id<MTLBuffer> nbuf = (__bridge id<MTLBuffer>)ctx->null_buf;
             [srset addAllocation:nbuf];
+        }
+        if (ctx->prefault_sink != NULL) {
+            __unsafe_unretained id<MTLBuffer> sbuf = (__bridge id<MTLBuffer>)ctx->prefault_sink;
+            [srset addAllocation:sbuf];
         }
         for (uint32_t i = 0u; i < DFM_M4_RING_CAP; i++) {
             if (!dfm_m4_slot_init(dev, &q4->slots[i])) {
@@ -1225,6 +1229,175 @@ static int32_t dfm_m4_q4_wait_event(
             (__bridge id<MTLSharedEvent>)mtl_event;
         [q waitForEvent:ev value:value];
         q4->pending_wait_event = 1;
+        if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
+        return DFM_M4_OK;
+    }
+    return DFM_M4_E_UNSUPPORTED;
+}
+
+static int32_t dfm_m4_q4_prefault_buffers(
+    DfmM4Stream *st,
+    const DfmM4BufBinding *bufs,
+    uint32_t num_bufs,
+    uint64_t *out_pages,
+    uint64_t *out_bytes,
+    uint64_t *out_completed_seq
+) {
+    struct DfmM4QueueState *q4 = st->m4_q;
+    DfmM4Ctx *ctx = st->ctx;
+    if (!q4 || !ctx || !ctx->device || !ctx->prefault_sink ||
+        ctx->psos[DFM_M4_K_PREFAULT_PAGES] == NULL) {
+        return DFM_M4_E_UNSUPPORTED;
+    }
+    if (st->first_failed_seq != 0u) {
+        if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
+        return DFM_M4_E_GPU;
+    }
+    if (@available(macOS 26.0, *)) {
+        if (q4->open_slot_idx >= 0) {
+            int32_t frc = dfm_m4_q4_flush(st, out_completed_seq);
+            if (frc != DFM_M4_OK) return frc;
+        }
+        while (st->inflight_count > 0u) {
+            dfm_m4_q4_wait_oldest_inflight(st);
+        }
+        if (st->first_failed_seq != 0u) {
+            if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
+            return DFM_M4_E_GPU;
+        }
+
+        __unsafe_unretained id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->device;
+        __unsafe_unretained id<MTL4CommandQueue> q = (__bridge id<MTL4CommandQueue>)q4->queue;
+        __unsafe_unretained id<MTL4ArgumentTable> tbl = (__bridge id<MTL4ArgumentTable>)q4->arg_table;
+        __unsafe_unretained id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)q4->event;
+        __unsafe_unretained id<MTLComputePipelineState> pso =
+            (__bridge id<MTLComputePipelineState>)ctx->psos[DFM_M4_K_PREFAULT_PAGES];
+        int has_persistent_rset = (q4->attached_ctx_rset && ctx->residency != NULL);
+
+        uint64_t total_pages = 0u;
+        uint64_t total_bytes = 0u;
+        const uint32_t chunk_max = 1024u;
+
+        uint32_t offset_idx = 0u;
+        while (offset_idx < num_bufs) {
+            uint32_t batch_n = num_bufs - offset_idx;
+            if (batch_n > chunk_max) batch_n = chunk_max;
+
+            int sidx = -1;
+            for (uint32_t i = 0u; i < DFM_M4_RING_CAP; i++) {
+                if (!q4->slots[i].in_use && !q4->slots[i].tainted) {
+                    sidx = (int)i;
+                    break;
+                }
+            }
+            if (sidx < 0) return DFM_M4_E_ENCODE;
+
+            DfmM4Slot *slot = &q4->slots[sidx];
+            size_t need_params = (size_t)batch_n * 16u;
+            if (!dfm_m4_slot_ensure_params_cap(dev, q4, slot, need_params) ||
+                !dfm_m4_slot_ensure_buf_cap(slot, batch_n)) {
+                return DFM_M4_E_ENCODE;
+            }
+            dfm_m4_slot_clear_transient(slot);
+
+            __unsafe_unretained id<MTL4CommandAllocator> alloc =
+                (__bridge id<MTL4CommandAllocator>)slot->allocator;
+            __unsafe_unretained id<MTL4CommandBuffer> cb =
+                (__bridge id<MTL4CommandBuffer>)slot->cb;
+            [alloc reset];
+            [cb beginCommandBufferWithAllocator:alloc];
+            id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            if (enc == nil) {
+                [cb endCommandBuffer];
+                return DFM_M4_E_ENCODE;
+            }
+            [enc setArgumentTable:tbl];
+            [enc setComputePipelineState:pso];
+            q4->last_pso = ctx->psos[DFM_M4_K_PREFAULT_PAGES];
+            memset(q4->bound_addr, 0, sizeof(q4->bound_addr));
+
+            slot->params_used = 0u;
+            uint32_t dispatched = 0u;
+            for (uint32_t bi = 0u; bi < batch_n; bi++) {
+                const DfmM4BufBinding *b = &bufs[offset_idx + bi];
+                if (!b->supported || b->mtl_buf == NULL || b->logical_len == 0u) continue;
+                if (b->base_offset >= b->mtl_cap) continue;
+                uint64_t avail = b->mtl_cap - b->base_offset;
+                uint64_t span = (b->logical_len < avail) ? b->logical_len : avail;
+                if (span == 0u) continue;
+
+                uint64_t np = (span + 16383u) / 16384u;
+                if (!b->persistent || !has_persistent_rset) {
+                    dfm_m4_slot_track_buf(slot, b->mtl_buf);
+                }
+                __unsafe_unretained id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>)b->mtl_buf;
+                uint64_t buf_addr = (uint64_t)[mbuf gpuAddress] + b->base_offset;
+                uint64_t sink_addr = ctx->prefault_sink_gpu_addr + ((uint64_t)(dispatched & 4095u) * 4u);
+
+                M4PrefaultPagesParams pp;
+                pp.num_pages = np;
+                pp.pad0 = 0u;
+                pp.pad1 = 0u;
+                size_t poff = slot->params_used;
+                memcpy(slot->params_ptr + poff, &pp, sizeof(pp));
+                slot->params_used = poff + 16u;
+                uint64_t paddr = slot->params_gpu_addr + (uint64_t)poff;
+
+                [tbl setAddress:(MTLGPUAddress)buf_addr atIndex:0u];
+                [tbl setAddress:(MTLGPUAddress)sink_addr atIndex:1u];
+                [tbl setAddress:(MTLGPUAddress)paddr atIndex:2u];
+
+                uint64_t gx = dfm_m4_ceil_div_u64(np, 256u);
+                if (gx > 256u) gx = 256u;
+                if (gx == 0u) gx = 1u;
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)gx, 1u, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+                total_pages += np;
+                total_bytes += span;
+                dispatched++;
+            }
+
+            [enc endEncoding];
+            if (dispatched > 0u) {
+                if (slot->alloc_count > 0u && slot->transient_rset != NULL) {
+                    __unsafe_unretained id<MTLResidencySet> trset =
+                        (__bridge id<MTLResidencySet>)slot->transient_rset;
+                    uint32_t pos = 0u;
+                    while (pos < slot->alloc_count) {
+                        uint32_t chunk = slot->alloc_count - pos;
+                        if (chunk > 64u) chunk = 64u;
+                        __unsafe_unretained id<MTLAllocation> batch[64];
+                        for (uint32_t k = 0u; k < chunk; k++) {
+                            batch[k] = (__bridge id<MTLAllocation>)slot->allocs[pos + k];
+                        }
+                        [trset addAllocations:batch count:(NSUInteger)chunk];
+                        pos += chunk;
+                    }
+                    [trset commit];
+                    [cb useResidencySet:trset];
+                }
+                [cb endCommandBuffer];
+
+                id<MTL4CommandBuffer> cbs[1] = { cb };
+                [q commit:cbs count:1u];
+                uint64_t sig = ++q4->signal_seq;
+                [q signalEvent:ev value:sig];
+                BOOL ok_wait = [ev waitUntilSignaledValue:sig timeoutMS:DFM_M4_WAIT_TIMEOUT_MS];
+                if (!ok_wait) {
+                    slot->tainted = 1;
+                    st->first_failed_seq = st->last_valid_seq + 1u;
+                    if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
+                    return DFM_M4_E_GPU;
+                }
+                dfm_m4_slot_clear_transient(slot);
+            } else {
+                [cb endCommandBuffer];
+            }
+            offset_idx += batch_n;
+        }
+
+        if (out_pages) *out_pages = total_pages;
+        if (out_bytes) *out_bytes = total_bytes;
         if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
         return DFM_M4_OK;
     }

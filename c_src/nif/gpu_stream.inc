@@ -417,6 +417,27 @@ static ERL_NIF_TERM dfm_gpu_submit_job(ErlNifEnv *caller_env, DfmGpuStream *s, D
                     enif_release_resource(job->u.wait_event.event);
                     job->u.wait_event.event = NULL;
                 }
+            } else if (job->kind == DFM_JOB_PREFAULT_M4) {
+                if (job->u.prefault.pinned != NULL && job->dev != NULL) {
+                    pthread_mutex_lock(&job->dev->retire_lock);
+                    for (uint32_t i = 0; i < job->u.prefault.count; i++) {
+                        if (job->u.prefault.pinned[i] != NULL) {
+                            backing_unref_locked(job->dev, job->u.prefault.pinned[i]);
+                        }
+                    }
+                    pthread_mutex_unlock(&job->dev->retire_lock);
+                }
+                if (job->u.prefault.bufs != NULL) {
+                    for (uint32_t i = 0; i < job->u.prefault.count; i++) {
+                        if (job->u.prefault.bufs[i] != NULL) {
+                            enif_release_resource(job->u.prefault.bufs[i]);
+                        }
+                    }
+                }
+                free(job->u.prefault.bufs);
+                free(job->u.prefault.pinned);
+                job->u.prefault.bufs = NULL;
+                job->u.prefault.pinned = NULL;
             }
             if (job->dev) enif_release_resource(job->dev);
             free(job);

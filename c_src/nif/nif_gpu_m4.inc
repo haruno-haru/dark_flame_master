@@ -741,3 +741,148 @@ static ERL_NIF_TERM nif_gpu_stream_wait_event_async(
     job->u.wait_event.value = (uint64_t)val;
     return dfm_gpu_submit_job(env, d->streams[stream_idx], job);
 }
+
+static ERL_NIF_TERM make_prefault_ok_map(
+    ErlNifEnv *env,
+    uint32_t buffers,
+    uint64_t pages,
+    uint64_t bytes,
+    uint32_t skipped
+) {
+    ERL_NIF_TERM keys[4] = {
+        g_atoms.k_buffers, g_atoms.k_pages, g_atoms.k_bytes, g_atoms.k_skipped
+    };
+    ERL_NIF_TERM vals[4] = {
+        enif_make_uint(env, buffers),
+        enif_make_uint64(env, pages),
+        enif_make_uint64(env, bytes),
+        enif_make_uint(env, skipped)
+    };
+    ERL_NIF_TERM map;
+    if (!enif_make_map_from_arrays(env, keys, vals, 4, &map)) {
+        return make_error_binary(env, "failed to construct prefault result map");
+    }
+    return enif_make_tuple2(env, g_atoms.ok, map);
+}
+
+static ERL_NIF_TERM nif_gpu_prefault_buffers_async(
+    ErlNifEnv *env,
+    int argc,
+    const ERL_NIF_TERM argv[]
+) {
+    if (argc != 4) return enif_make_badarg(env);
+    DfmGpuDevice *d = NULL;
+    unsigned int list_len = 0;
+    int stream_idx = 0;
+    if (!enif_get_resource(env, argv[0], DFM_GPU_CTX_TYPE, (void **)&d) || !d ||
+        !enif_get_list_length(env, argv[1], &list_len) ||
+        !enif_get_int(env, argv[2], &stream_idx) || stream_idx < 0 ||
+        !enif_is_ref(env, argv[3])) {
+        return enif_make_badarg(env);
+    }
+    int ns = atomic_load_explicit(&d->num_streams, memory_order_acquire);
+    if (stream_idx >= ns || !d->streams[stream_idx]) {
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.invalid_stream);
+    }
+    if (list_len == 0u) {
+        return make_prefault_ok_map(env, 0u, 0u, 0u, 0u);
+    }
+
+    DfmGpuBuf **all_bufs = (DfmGpuBuf **)calloc(list_len, sizeof(DfmGpuBuf *));
+    if (!all_bufs) return make_error_binary(env, "out of memory");
+
+    ERL_NIF_TERM cur = argv[1], head = 0;
+    for (unsigned int i = 0u; i < list_len; i++) {
+        DfmGpuBuf *b = NULL;
+        if (!enif_get_list_cell(env, cur, &head, &cur) ||
+            !enif_get_resource(env, head, DFM_GPU_BUF_TYPE, (void **)&b) || !b) {
+            free(all_bufs);
+            return enif_make_badarg(env);
+        }
+        if (b->dev != d) {
+            free(all_bufs);
+            return enif_make_tuple2(env, g_atoms.error, g_atoms.device_mismatch);
+        }
+        all_bufs[i] = b;
+    }
+
+    DfmGpuBuf **kept_bufs = (DfmGpuBuf **)calloc(list_len, sizeof(DfmGpuBuf *));
+    DfmGpuBacking **kept_pinned = (DfmGpuBacking **)calloc(list_len, sizeof(DfmGpuBacking *));
+    if (!kept_bufs || !kept_pinned) {
+        free(all_bufs);
+        free(kept_bufs);
+        free(kept_pinned);
+        return make_error_binary(env, "out of memory");
+    }
+
+    int m4_ready = (d->m4_ctx != NULL && d->supports_host_wrap && g_dfm_priv.pinned);
+    int deallocated = 0;
+    uint32_t kept = 0u;
+    uint32_t skipped = 0u;
+
+    pthread_mutex_lock(&d->retire_lock);
+    for (unsigned int i = 0u; i < list_len; i++) {
+        DfmGpuBuf *b = all_bufs[i];
+        if (b->deallocated) {
+            deallocated = 1;
+            break;
+        }
+        if (m4_ready && b->nbytes > 0 && b->backing != NULL &&
+            b->backing->origin == DFM_BACKING_OWNED && b->backing->host_mem != NULL) {
+            atomic_fetch_add_explicit(&b->backing->refcount, 1, memory_order_relaxed);
+            kept_bufs[kept] = b;
+            kept_pinned[kept] = b->backing;
+            kept++;
+        } else {
+            skipped++;
+        }
+    }
+    if (deallocated) {
+        for (uint32_t i = 0u; i < kept; i++) {
+            backing_unref_locked(d, kept_pinned[i]);
+        }
+    }
+    pthread_mutex_unlock(&d->retire_lock);
+    free(all_bufs);
+
+    if (deallocated) {
+        free(kept_bufs);
+        free(kept_pinned);
+        return enif_make_tuple2(env, g_atoms.error, g_atoms.buffer_deallocated);
+    }
+    if (kept == 0u) {
+        free(kept_bufs);
+        free(kept_pinned);
+        return make_prefault_ok_map(env, 0u, 0u, 0u, skipped);
+    }
+
+    DfmGpuJob *job = (DfmGpuJob *)calloc(1, sizeof(DfmGpuJob));
+    ErlNifEnv *jenv = job ? enif_alloc_env() : NULL;
+    if (!job || !jenv) {
+        pthread_mutex_lock(&d->retire_lock);
+        for (uint32_t i = 0u; i < kept; i++) {
+            backing_unref_locked(d, kept_pinned[i]);
+        }
+        pthread_mutex_unlock(&d->retire_lock);
+        if (jenv) enif_free_env(jenv);
+        free(job);
+        free(kept_bufs);
+        free(kept_pinned);
+        return make_error_binary(env, "out of memory");
+    }
+
+    enif_keep_resource(d);
+    for (uint32_t i = 0u; i < kept; i++) {
+        enif_keep_resource(kept_bufs[i]);
+    }
+    job->kind = DFM_JOB_PREFAULT_M4;
+    job->dev = d;
+    job->env = jenv;
+    enif_self(env, &job->caller);
+    job->ref = enif_make_copy(jenv, argv[3]);
+    job->u.prefault.bufs = kept_bufs;
+    job->u.prefault.pinned = kept_pinned;
+    job->u.prefault.count = kept;
+    job->u.prefault.skipped_init = skipped;
+    return dfm_gpu_submit_job(env, d->streams[stream_idx], job);
+}

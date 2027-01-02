@@ -57,7 +57,8 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
     gated_delta_step_norm: {[:out_id, :state_out_id], false},
     gated_delta_verify_tree: {[:y_id, :delta_tape_id, :k_tape_id, :g_tape_id], false},
     gated_delta_commit_path: {[:state_out_id], false},
-    quant_gather_w4: {[:out_id], false}
+    quant_gather_w4: {[:out_id], false},
+    q2_lm_head_argmax: {[:out_id], false}
   }
 
   @op_use_specs %{
@@ -166,7 +167,8 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
          :state_in_id
        ], [], true},
     gated_delta_commit_path:
-      {[:k_tape_id, :delta_tape_id, :g_tape_id, :path_id, :state_in_id], [], false}
+      {[:k_tape_id, :delta_tape_id, :g_tape_id, :path_id, :state_in_id], [], false},
+    q2_lm_head_argmax: {[:x_id, :w_id, :s_id, :b_id, :w2_id, :sb2_id], [], false}
   }
 
   def op_defs({:copy_node, _src, dst, _b}), do: [dst]
@@ -254,6 +256,9 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   defp op_ephemeral_def({:top_k_norm, s}) when is_map(s),
     do: {:ok, {:topk_radix_tmp, Map.fetch!(s, :val_id)}}
 
+  defp op_ephemeral_def({:q2_lm_head_argmax, s}) when is_map(s),
+    do: {:ok, {:q2_shortlist_tmp, Map.fetch!(s, :out_id)}}
+
   defp op_ephemeral_def(_op), do: :none
 
   defp op_ephemeral_use({tag, s}) when tag in [:gather_qmm, :gather_qmm_glu] and is_map(s) do
@@ -313,6 +318,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
           {:arg_tmp, _} -> def_idx
           {:qmm_splitk_tmp, _} -> def_idx
           {:topk_radix_tmp, _} -> def_idx
+          {:q2_shortlist_tmp, _} -> def_idx
           {:moe_route_tmp, _} -> max(def_idx, Map.get(uses, key, def_idx))
           nid -> max(def_idx, Map.get(uses, nid, def_idx))
         end
@@ -341,6 +347,8 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
     gpu_core_count = Map.get(plan, :gpu_core_count, 0) || 0
 
     # 1. Pre-evaluate dynamic sizes for all scratch keys + FlashDecode/ArgReduce/MoE/Indexer/SplitK/TopK plans
+    q2_shortlist = compute_q2_shortlist_meta(plan.ops, dims_tuple)
+
     {fa_splits, fd_gqa_splits, arg_splits, moe_routes, block_scores, qmm_splitk, topk_radix} =
       Enum.reduce(plan.ops, {%{}, %{}, %{}, %{}, %{}, %{}, %{}}, fn
         {:qmm, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
@@ -574,6 +582,10 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
               {_, _, _, _, _, _, _, _, _, tot} = Map.fetch!(topk_radix, oid)
               tot
 
+            {:q2_shortlist_tmp, oid} ->
+              {_, _, _, _, tot} = Map.fetch!(q2_shortlist, oid)
+              tot
+
             nid ->
               eval_dim(Map.fetch!(plan.node_bytes, nid), dims_tuple)
           end
@@ -604,6 +616,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
       block_scores: block_scores,
       qmm_splitk: qmm_splitk,
       topk_radix: topk_radix,
+      q2_shortlist: q2_shortlist,
       staged_w4_ok?: staged_w4_ok?,
       prefill_nax_ok?: prefill_nax_ok?,
       apple11?: apple11?,
@@ -626,7 +639,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
     end
 
     hdr_flags =
-      if(Enum.any?(plan.ops, &match?({:arg_reduce, _}, &1)), do: plan_flag_flush(), else: 0) |||
+      if(plan_requires_flush?(plan.ops), do: plan_flag_flush(), else: 0) |||
         if(plan_prefers_concurrent?(plan.ops, dims_tuple), do: plan_flag_concurrent(), else: 0)
 
     hdr =
@@ -671,6 +684,37 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
         _ -> false
       end)
     end
+  end
+
+  defp compute_q2_shortlist_meta(ops, dims_tuple) do
+    Enum.reduce(ops, %{}, fn
+      {:q2_lm_head_argmax, s}, acc ->
+        n = eval_dim(s.n, dims_tuple)
+
+        entry =
+          if n > 0 and s.rows_per_sg >= 1 and s.rows_per_sg <= 128 do
+            gx = ceil_div(n, 4 * s.rows_per_sg)
+            num_cands = gx * 8
+            cand_len = num_cands * 4
+            cand_stride = align256(cand_len)
+            {gx, num_cands, cand_len, cand_stride, cand_stride * 2}
+          else
+            {0, 0, 0, 0, 0}
+          end
+
+        Map.put(acc, s.out_id, entry)
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp plan_requires_flush?(ops) do
+    Enum.any?(ops, fn
+      {:arg_reduce, _} -> true
+      {:q2_lm_head_argmax, _} -> true
+      _ -> false
+    end)
   end
 
   defp find_free_gap(sorted_live, needed) do

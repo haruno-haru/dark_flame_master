@@ -730,6 +730,23 @@ struct GatedDeltaCommitPathParams {
     uint pad0;
 };
 
+struct PrefaultPagesParams {
+    ulong num_pages;      /* >= 1: number of 16 KiB Apple Silicon pages to touch */
+    uint pad0;
+    uint pad1;
+};
+
+struct Q2ShortlistParams {
+    uint N;               /* vocab rows (>= 1) */
+    uint K;               /* hidden dim (>= 64, K % 64 == 0) */
+    uint rows_per_sg;     /* Pass 1: rows per SG (1..128, default 32); 0 otherwise */
+    uint top_k;           /* Pass 2: shortlist size (1..128, default 64); 0 otherwise */
+    uint num_cands;       /* Pass 1/2: total candidates (= pass1_grid_x * 8); 0 for convert */
+    uint flags;           /* Pass 2: bit0=out_is_s64, bit1=round_score_to_t; 0 otherwise */
+    uint pad0;
+    uint pad1;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)

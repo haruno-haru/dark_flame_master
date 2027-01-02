@@ -1518,9 +1518,121 @@ defmodule DarkFlameMaster.GPU do
     end
   end
 
+  @doc false
   defp validate_optional_non_neg_int_value!(other, key) do
     raise ArgumentError, "invalid #{key}: #{inspect(other)}, expected a non-negative integer"
   end
+
+  @doc """
+  Touches one byte per 16 KiB Apple Silicon GPU page across the provided GPU buffers,
+  tensors, or quantized weights via `dfm_m4_prefault_pages` so XNU/AGX GPU IOPT page
+  tables are wired once at load time instead of stalling Request #1.
+
+  Zero-length, CPU-backed, discrete/private, and non-Metal-4 buffers are skipped
+  gracefully without error.
+  """
+  @spec prefault_buffers([term()], keyword()) ::
+          {:ok,
+           %{
+             buffers: non_neg_integer(),
+             pages: non_neg_integer(),
+             bytes: non_neg_integer(),
+             skipped: non_neg_integer()
+           }}
+          | {:error, term()}
+  def prefault_buffers(items, opts \\ []) when is_list(items) and is_list(opts) do
+    device_id = device_id_from_opts!(opts)
+    stream_idx = Keyword.get(opts, :stream_idx, 0)
+
+    unless is_integer(stream_idx) and stream_idx >= 0 do
+      raise ArgumentError,
+            "invalid :stream_idx option: #{inspect(stream_idx)}, expected a non-negative integer"
+    end
+
+    case collect_prefault_refs(items, device_id, [], 0) do
+      {:error, _} = err ->
+        err
+
+      {:ok, refs_rev, skipped} ->
+        refs = refs_rev |> Enum.reverse() |> Enum.uniq()
+
+        if refs == [] do
+          {:ok, %{buffers: 0, pages: 0, bytes: 0, skipped: skipped}}
+        else
+          with {:ok, ctx} <- context(opts),
+               {:ok, stats} <- NIF.gpu_prefault_buffers(ctx, refs, stream_idx) do
+            {:ok, %{stats | skipped: stats.skipped + skipped}}
+          end
+        end
+    end
+  end
+
+  defp collect_prefault_refs([], _device_id, refs_acc, skipped),
+    do: {:ok, refs_acc, skipped}
+
+  defp collect_prefault_refs([item | rest], device_id, refs_acc, skipped) do
+    case extract_prefault_item(item, device_id, refs_acc, skipped) do
+      {:ok, refs_next, skipped_next} ->
+        collect_prefault_refs(rest, device_id, refs_next, skipped_next)
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp extract_prefault_item(nil, _device_id, refs, skipped), do: {:ok, refs, skipped + 1}
+
+  defp extract_prefault_item(ref, _device_id, refs, skipped) when is_reference(ref),
+    do: {:ok, [ref | refs], skipped}
+
+  defp extract_prefault_item(
+         %Nx.Tensor{data: %DarkFlameMaster.Backend{device: :gpu, device_id: dev_id, ref: ref}},
+         device_id,
+         refs,
+         skipped
+       )
+       when is_reference(ref) do
+    if dev_id == device_id do
+      {:ok, [ref | refs], skipped}
+    else
+      {:error, :device_mismatch}
+    end
+  end
+
+  defp extract_prefault_item(%Nx.Tensor{}, _device_id, refs, skipped),
+    do: {:ok, refs, skipped + 1}
+
+  defp extract_prefault_item(%Nx.Pointer{}, _device_id, refs, skipped),
+    do: {:ok, refs, skipped + 1}
+
+  defp extract_prefault_item(ptr, _device_id, refs, skipped) when is_integer(ptr),
+    do: {:ok, refs, skipped + 1}
+
+  defp extract_prefault_item(%DarkFlameMaster.QuantizedWeight{} = qw, device_id, refs, skipped) do
+    items = [qw.packed, qw.scales | if(qw.biases != nil, do: [qw.biases], else: [])]
+    collect_prefault_refs(items, device_id, refs, skipped)
+  end
+
+  defp extract_prefault_item(
+         %DarkFlameMaster.Quantization.Q2Shortlist{w2: w2, sb2: sb2},
+         device_id,
+         refs,
+         skipped
+       ) do
+    collect_prefault_refs([w2, sb2], device_id, refs, skipped)
+  end
+
+  defp extract_prefault_item(list, device_id, refs, skipped) when is_list(list),
+    do: collect_prefault_refs(list, device_id, refs, skipped)
+
+  defp extract_prefault_item(tuple, device_id, refs, skipped) when is_tuple(tuple),
+    do: collect_prefault_refs(Tuple.to_list(tuple), device_id, refs, skipped)
+
+  defp extract_prefault_item(%{} = map, device_id, refs, skipped) when not is_struct(map),
+    do: collect_prefault_refs(Map.values(map), device_id, refs, skipped)
+
+  defp extract_prefault_item(_other, _device_id, refs, skipped),
+    do: {:ok, refs, skipped + 1}
 
   defp device_id_from_opts!(opts) do
     device_id = Keyword.get(opts, :device_id, 0)

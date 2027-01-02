@@ -41,6 +41,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
           speculative_mode: :string,
           draft_len: :integer,
           tree_nodes: :integer,
+          lm_head_shortlist: :string,
+          prefault: :boolean,
           pftrace: :string
         ]
       )
@@ -68,6 +70,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     expert_offload_opt = resolve_expert_offload!(Keyword.get(opts, :expert_offload))
     expert_cache_opt = Keyword.get(opts, :expert_cache_mib)
     expert_io_threads_opt = Keyword.get(opts, :expert_io_threads)
+    lm_head_shortlist_opt = resolve_lm_head_shortlist!(Keyword.get(opts, :lm_head_shortlist))
+    prefault_opt = Keyword.get(opts, :prefault)
 
     if ple_mode == nil and (ple_offload_opt != nil or ple_cache_opt != nil) do
       _ = Qwen4.resolve_ple_offload_opts!(ple_offload_opt, ple_cache_opt)
@@ -181,8 +185,18 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
             do: Keyword.put(lo, :expert_cache_mib, expert_cache_opt),
             else: lo
 
-        if expert_io_threads_opt != nil,
-          do: Keyword.put(lo, :expert_io_threads, expert_io_threads_opt),
+        lo =
+          if expert_io_threads_opt != nil,
+            do: Keyword.put(lo, :expert_io_threads, expert_io_threads_opt),
+            else: lo
+
+        lo =
+          if lm_head_shortlist_opt != nil,
+            do: Keyword.put(lo, :lm_head_shortlist, lm_head_shortlist_opt),
+            else: lo
+
+        if prefault_opt != nil,
+          do: Keyword.put(lo, :prefault, prefault_opt),
           else: lo
       end)
 
@@ -233,8 +247,26 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
               " | MoE=offloaded (#{length(model.expert_offload_layers)}L, cache=#{model.expert_cache_mib} MiB)",
             else: ""
 
+        shortlist_str =
+          case Map.get(model, :lm_head_shortlist_mode, :off) do
+            :off ->
+              ""
+
+            mode ->
+              " | lm_head=#{mode} (#{fmt1(Map.get(model, :lm_head_shortlist_ms, 0.0))} ms)"
+          end
+
+        prefault_str =
+          case Map.get(model, :prefault_stats) do
+            %{pages: pages, buffers: bufs} ->
+              " | prefault=#{fmt1(Map.get(model, :prefault_ms, 0.0))} ms (#{bufs} bufs, #{pages} pgs)"
+
+            _ ->
+              " | prefault=off"
+          end
+
         IO.puts(
-          "Block layers  : #{block_layers} | max_seq=#{max_seq} | gen_tokens=#{gen_tokens} | runs=#{runs} | PLE=#{ple_mode_str}#{moe_mode_str}#{spec_str}"
+          "Block layers  : #{block_layers} | max_seq=#{max_seq} | gen_tokens=#{gen_tokens} | runs=#{runs} | PLE=#{ple_mode_str}#{moe_mode_str}#{shortlist_str}#{prefault_str}#{spec_str}"
         )
 
         IO.puts(
@@ -565,6 +597,19 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     csv
     |> String.split(",", trim: true)
     |> Enum.map(&String.to_integer/1)
+  end
+
+  defp resolve_lm_head_shortlist!(nil), do: nil
+  defp resolve_lm_head_shortlist!("false"), do: false
+  defp resolve_lm_head_shortlist!("none"), do: false
+  defp resolve_lm_head_shortlist!("off"), do: false
+  defp resolve_lm_head_shortlist!("q2_top64"), do: :q2_top64
+  defp resolve_lm_head_shortlist!("q2_top32"), do: :q2_top32
+  defp resolve_lm_head_shortlist!("auto"), do: :auto
+
+  defp resolve_lm_head_shortlist!(other) do
+    raise ArgumentError,
+          "--lm-head-shortlist must be false, none, q2_top64, q2_top32, or auto, got #{inspect(other)}"
   end
 
   defp format_quant_banner(cfg) do

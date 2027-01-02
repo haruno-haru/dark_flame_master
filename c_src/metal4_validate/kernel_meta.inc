@@ -84,7 +84,11 @@ typedef enum {
     M4_FAM_GEMM_V2_FP8,
     M4_FAM_GEMM_V2_INT8,
     M4_FAM_QMM_INT8_SUBBYTE,
-    M4_FAM_GEMM_V2_FP8_PERSIST
+    M4_FAM_GEMM_V2_FP8_PERSIST,
+    M4_FAM_PREFAULT_PAGES,
+    M4_FAM_QMM_TO_Q2_G64_MSE,
+    M4_FAM_Q2_G64_PASS1_TOP2,
+    M4_FAM_Q2_PASS2_RERANK
 } M4KernelFamily;
 
 typedef struct {
@@ -106,6 +110,7 @@ struct DfmM4Ctx {
     void *library;                                  /* CFBridgingRetain(id<MTLLibrary>) */
     void *library41;                                /* CFBridgingRetain(id<MTLLibrary>) or NULL */
     void *null_buf;                                 /* CFBridgingRetain(id<MTLBuffer>) */
+    void *prefault_sink;                            /* CFBridgingRetain(id<MTLBuffer>) */
     void *psos[DFM_M4_KERNEL_COUNT];                /* CFBridgingRetain(id<MTLComputePipelineState>) */
     uint32_t max_tg_threads[DFM_M4_KERNEL_COUNT];
     uint64_t metallib_bytes;
@@ -122,6 +127,7 @@ struct DfmM4Ctx {
     uint32_t persistent_tg_128;
     uint32_t gpu_core_count;
     uint64_t null_gpu_addr;
+    uint64_t prefault_sink_gpu_addr;
     int shader_validation;
     int verify_readonly;
     uint64_t registry_id;
@@ -1137,6 +1143,43 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.write_mask = (uint16_t)(1u << 3);
             m.aux0 = 64u;
             m.aux1 = 1u;
+            return m;
+        case DFM_M4_K_PREFAULT_PAGES:
+            m.family = M4_FAM_PREFAULT_PAGES;
+            m.nargs = 2u;
+            m.params_len = sizeof(M4PrefaultPagesParams);
+            m.elem_bytes = 1u;
+            m.write_mask = (uint16_t)(1u << 1);
+            return m;
+        case DFM_M4_K_Q6G64_TO_Q2G64_MSE_BF16:
+        case DFM_M4_K_Q6G64_TO_Q2G64_MSE_F16:
+        case DFM_M4_K_Q4G64_TO_Q2G64_MSE_BF16:
+        case DFM_M4_K_Q4G64_TO_Q2G64_MSE_F16:
+            m.family = M4_FAM_QMM_TO_Q2_G64_MSE;
+            m.nargs = 5u;
+            m.params_len = sizeof(M4Q2ShortlistParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)((1u << 3) | (1u << 4));
+            m.aux0 = (kid >= DFM_M4_K_Q4G64_TO_Q2G64_MSE_BF16) ? 4u : 6u;
+            return m;
+        case DFM_M4_K_Q2_G64_PASS1_TOP2_BF16:
+        case DFM_M4_K_Q2_G64_PASS1_TOP2_F16:
+            m.family = M4_FAM_Q2_G64_PASS1_TOP2;
+            m.nargs = 5u;
+            m.params_len = sizeof(M4Q2ShortlistParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)((1u << 3) | (1u << 4));
+            return m;
+        case DFM_M4_K_Q2_PASS2_RERANK_W6G64_BF16:
+        case DFM_M4_K_Q2_PASS2_RERANK_W6G64_F16:
+        case DFM_M4_K_Q2_PASS2_RERANK_W4G64_BF16:
+        case DFM_M4_K_Q2_PASS2_RERANK_W4G64_F16:
+            m.family = M4_FAM_Q2_PASS2_RERANK;
+            m.nargs = 7u;
+            m.params_len = sizeof(M4Q2ShortlistParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)(1u << 6);
+            m.aux0 = (kid >= DFM_M4_K_Q2_PASS2_RERANK_W4G64_BF16) ? 4u : 6u;
             return m;
         default:
             return m;

@@ -483,7 +483,8 @@ typedef enum {
     DFM_JOB_METAL4 = 13,
     DFM_JOB_RESET_M4 = 14,
     DFM_JOB_FROM_FILE_RANGES = 15,
-    DFM_JOB_WAIT_EVENT_M4 = 16
+    DFM_JOB_WAIT_EVENT_M4 = 16,
+    DFM_JOB_PREFAULT_M4 = 17
 } DfmGpuJobKind;
 
 struct DfmGpuJob {
@@ -612,6 +613,13 @@ struct DfmGpuJob {
             int copy_if_unaligned;
             int copy_if_host;
         } from_dlpack;
+
+        struct {
+            DfmGpuBuf **bufs;
+            DfmGpuBacking **pinned;
+            uint32_t count;
+            uint32_t skipped_init;
+        } prefault;
     } u;
 };
 
@@ -641,7 +649,7 @@ static void dfm_gpu_event_dtor(ErlNifEnv *env, void *obj);
  * DfmMetalSlab, DfmDlpackCapsule, DfmDlpackCpuBuf, or synchronization protocol changes.
  */
 #define DFM_NIF_PRIV_MAGIC 0x44464d4eu
-#define DFM_NIF_STATE_ABI  24u
+#define DFM_NIF_STATE_ABI  25u
 #define DFM_POOL_WAKE_SLOTS 64
 #if defined(__aarch64__) || defined(__x86_64__) || defined(__i386__)
 #define DFM_POOL_SPIN_ITERS 10000
@@ -804,7 +812,7 @@ typedef struct {
 } DfmNifPriv;
 
 /* Compile-time ABI v24 layout & constant pins (portable across LP64 targets). */
-_Static_assert(DFM_NIF_STATE_ABI == 24u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
+_Static_assert(DFM_NIF_STATE_ABI == 25u, "Update ABI layout pins when bumping DFM_NIF_STATE_ABI");
 _Static_assert(DFM_MAX_STREAMS == 8, "DFM_MAX_STREAMS changes DfmGpuDevice/Backing/Kernel ABI");
 _Static_assert(DFM_DEFERRED_INLINE_CAP == 16, "DFM_DEFERRED_INLINE_CAP changes DfmGpuDevice ABI");
 _Static_assert(DFM_POOL_WAKE_SLOTS == 64, "DFM_POOL_WAKE_SLOTS changes DfmCpuPool ABI");

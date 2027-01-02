@@ -416,7 +416,7 @@ static uint32_t dfm_m4_probe_persistent_tg_128(id<MTLDevice> dev, id<MTLLibrary>
 static int dfm_m4_load_metallib41(id<MTLDevice> dev, uint32_t jit_lang, id<MTLLibrary> *out_lib41) {
     if (out_lib41) *out_lib41 = nil;
     if (dev == nil || jit_lang < 410u) return 0;
-    uint32_t expected_m41 = DFM_M4_KERNEL_COUNT - DFM_M4_M41_KERNEL_BASE;
+    uint32_t expected_m41 = DFM_M4_M41_KERNEL_COUNT;
     unsigned long lib41_sz = 0;
     const uint8_t *lib41_ptr = dfm_m4_find_embedded_metallib41(&lib41_sz);
     if (lib41_ptr == NULL || lib41_sz == 0) {
@@ -1099,6 +1099,15 @@ DfmM4Ctx *dfm_m4_ctx_create(
             return NULL;
         }
         memset([null_buf contents], 0, DFM_M4_NULL_BUF_BYTES);
+        id<MTLBuffer> prefault_sink = [dev newBufferWithLength:16384u
+                                                       options:MTLResourceStorageModeShared];
+        if (prefault_sink == nil) {
+            if (err_reason && err_reason_cap > 0) {
+                snprintf(err_reason, err_reason_cap, "prefault sink buffer allocation failed");
+            }
+            return NULL;
+        }
+        memset([prefault_sink contents], 0, 16384u);
 
         DfmM4Ctx *ctx = (DfmM4Ctx *)calloc(1, sizeof(DfmM4Ctx));
         if (!ctx) {
@@ -1111,6 +1120,8 @@ DfmM4Ctx *dfm_m4_ctx_create(
         ctx->library = (void *)CFBridgingRetain(lib);
         ctx->null_buf = (void *)CFBridgingRetain(null_buf);
         ctx->null_gpu_addr = (uint64_t)[null_buf gpuAddress];
+        ctx->prefault_sink = (void *)CFBridgingRetain(prefault_sink);
+        ctx->prefault_sink_gpu_addr = (uint64_t)[prefault_sink gpuAddress];
         ctx->metallib_bytes = (uint64_t)lib_sz;
         ctx->counters = counters;
         ctx->jit_ok = 1;
@@ -1146,7 +1157,10 @@ DfmM4Ctx *dfm_m4_ctx_create(
             return NULL;
         }
 
-        for (uint32_t i = 0; i < DFM_M4_BASE_KERNEL_COUNT; i++) {
+        for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
+            if (i >= DFM_M4_M41_KERNEL_BASE && i < DFM_M4_M41_KERNEL_END) {
+                continue;
+            }
             NSString *fnName = [NSString stringWithUTF8String:kKernelNames[i]];
             id<MTLFunction> fn = (fnName != nil) ? [lib newFunctionWithName:fnName] : nil;
             if (fn == nil) {
@@ -1184,12 +1198,12 @@ DfmM4Ctx *dfm_m4_ctx_create(
             ctx->max_tg_threads[i] = (max_t > 1024u) ? 1024u : (uint32_t)max_t;
         }
 
-        /* Optional Metal 4.1 shader library (__DATA,__dfm_m41lib, kernels 236..). */
-        if (ctx->metal41_ok && lib41 != nil && DFM_M4_KERNEL_COUNT > DFM_M4_M41_KERNEL_BASE) {
+        /* Optional Metal 4.1 shader library (__DATA,__dfm_m41lib, kernels 290..318). */
+        if (ctx->metal41_ok && lib41 != nil && DFM_M4_M41_KERNEL_COUNT > 0u) {
 #if defined(__MAC_27_0)
             if (@available(macOS 27.0, *)) {
                 int all_m41_ok = 1;
-                for (uint32_t i = DFM_M4_M41_KERNEL_BASE; i < DFM_M4_KERNEL_COUNT; i++) {
+                for (uint32_t i = DFM_M4_M41_KERNEL_BASE; i < DFM_M4_M41_KERNEL_END; i++) {
                     NSString *fnName = [NSString stringWithUTF8String:kKernelNames[i]];
                     id<MTLFunction> fn = (fnName != nil) ? [lib41 newFunctionWithName:fnName] : nil;
                     if (fn == nil) {
@@ -1230,7 +1244,7 @@ DfmM4Ctx *dfm_m4_ctx_create(
                     }
                 }
                 if (!all_m41_ok) {
-                    for (uint32_t i = DFM_M4_M41_KERNEL_BASE; i < DFM_M4_KERNEL_COUNT; i++) {
+                    for (uint32_t i = DFM_M4_M41_KERNEL_BASE; i < DFM_M4_M41_KERNEL_END; i++) {
                         if (ctx->psos[i] != NULL) {
                             CFRelease(ctx->psos[i]);
                             ctx->psos[i] = NULL;
@@ -1248,7 +1262,7 @@ DfmM4Ctx *dfm_m4_ctx_create(
             ctx->metal41_ok = 0;
             ctx->persistent_tg_128 = 0u;
 #endif
-        } else if (DFM_M4_KERNEL_COUNT > DFM_M4_M41_KERNEL_BASE) {
+        } else if (DFM_M4_M41_KERNEL_COUNT > 0u) {
             ctx->metal41_ok = 0;
             ctx->persistent_tg_128 = dfm_m4_probe_persistent_tg_128(dev, lib, nil);
         }
@@ -1772,6 +1786,10 @@ void dfm_m4_ctx_destroy(DfmM4Ctx *ctx) {
                 CFRelease(ctx->psos[i]);
                 ctx->psos[i] = NULL;
             }
+        }
+        if (ctx->prefault_sink != NULL) {
+            CFRelease(ctx->prefault_sink);
+            ctx->prefault_sink = NULL;
         }
         if (ctx->null_buf != NULL) {
             CFRelease(ctx->null_buf);
@@ -2793,6 +2811,104 @@ int32_t dfm_m4_stream_wait_event(
         st->open_max_seq = 0u;
         st->hazard_read_count = 0u;
         st->hazard_write_count = 0u;
+        if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
+        return DFM_M4_OK;
+    }
+}
+
+int32_t dfm_m4_prefault_buffers(
+    DfmM4Stream *st,
+    const DfmM4BufBinding *bufs,
+    uint32_t num_bufs,
+    uint64_t *out_pages,
+    uint64_t *out_bytes,
+    uint64_t *out_completed_seq
+) {
+    if (out_pages) *out_pages = 0u;
+    if (out_bytes) *out_bytes = 0u;
+    if (out_completed_seq) *out_completed_seq = st ? st->last_valid_seq : 0u;
+    if (num_bufs == 0u) return DFM_M4_OK;
+    if (!st || !bufs) return DFM_M4_E_BOUNDS;
+    if (st->first_failed_seq != 0u) return DFM_M4_E_GPU;
+    DfmM4Ctx *ctx = st->ctx;
+    if (!ctx || !ctx->prefault_sink || ctx->psos[DFM_M4_K_PREFAULT_PAGES] == NULL) {
+        return DFM_M4_E_UNSUPPORTED;
+    }
+
+    @autoreleasepool {
+        dfm_m4_residency_heartbeat(ctx, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+        if (st->m4_q != NULL) {
+            return dfm_m4_q4_prefault_buffers(
+                st, bufs, num_bufs, out_pages, out_bytes, out_completed_seq
+            );
+        }
+        if (st->open_cb != NULL) {
+            int32_t frc = dfm_m4_stream_flush(st, out_completed_seq);
+            if (frc != DFM_M4_OK) return frc;
+        }
+        while (st->inflight_count > 0u) {
+            dfm_m4_wait_oldest_inflight(st);
+        }
+        if (st->first_failed_seq != 0u) {
+            if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
+            return DFM_M4_E_GPU;
+        }
+
+        __unsafe_unretained id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)st->queue;
+        __unsafe_unretained id<MTLBuffer> sink = (__bridge id<MTLBuffer>)ctx->prefault_sink;
+        __unsafe_unretained id<MTLComputePipelineState> pso =
+            (__bridge id<MTLComputePipelineState>)ctx->psos[DFM_M4_K_PREFAULT_PAGES];
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        if (cb == nil) return DFM_M4_E_ENCODE;
+        id<MTLComputeCommandEncoder> enc =
+            [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+        if (enc == nil) return DFM_M4_E_ENCODE;
+
+        [enc setComputePipelineState:pso];
+        uint64_t total_pages = 0u;
+        uint64_t total_bytes = 0u;
+        uint32_t dispatched = 0u;
+
+        for (uint32_t i = 0u; i < num_bufs; i++) {
+            const DfmM4BufBinding *b = &bufs[i];
+            if (!b->supported || b->mtl_buf == NULL || b->logical_len == 0u) continue;
+            if (b->base_offset >= b->mtl_cap) continue;
+            uint64_t avail = b->mtl_cap - b->base_offset;
+            uint64_t span = (b->logical_len < avail) ? b->logical_len : avail;
+            if (span == 0u) continue;
+
+            uint64_t np = (span + 16383u) / 16384u;
+            M4PrefaultPagesParams pp;
+            pp.num_pages = np;
+            pp.pad0 = 0u;
+            pp.pad1 = 0u;
+            __unsafe_unretained id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>)b->mtl_buf;
+            [enc setBuffer:mbuf offset:(NSUInteger)b->base_offset atIndex:0u];
+            [enc setBuffer:sink offset:0u atIndex:1u];
+            [enc setBytes:&pp length:sizeof(pp) atIndex:2u];
+            uint64_t gx = dfm_m4_ceil_div_u64(np, 256u);
+            if (gx > 256u) gx = 256u;
+            if (gx == 0u) gx = 1u;
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)gx, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            total_pages += np;
+            total_bytes += span;
+            dispatched++;
+        }
+
+        [enc endEncoding];
+        if (dispatched > 0u) {
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                st->first_failed_seq = st->last_valid_seq + 1u;
+                if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
+                return DFM_M4_E_GPU;
+            }
+        }
+        if (out_pages) *out_pages = total_pages;
+        if (out_bytes) *out_bytes = total_bytes;
         if (out_completed_seq) *out_completed_seq = st->last_valid_seq;
         return DFM_M4_OK;
     }

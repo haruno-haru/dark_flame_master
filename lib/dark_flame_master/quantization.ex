@@ -33,7 +33,18 @@ defmodule DarkFlameMaster.Quantization do
 
   import Nx.Defn, only: [deftransform: 2]
 
-  alias DarkFlameMaster.{Backend, CustomKernel.Builtin, Dynamic, QuantizedWeight, Toolchain}
+  require DarkFlameMaster.Metal4Plan.ABI, as: ABI
+
+  alias DarkFlameMaster.{
+    Backend,
+    CustomKernel.Builtin,
+    Dynamic,
+    GPU,
+    QuantizedWeight,
+    Toolchain
+  }
+
+  alias DarkFlameMaster.Quantization.Q2Shortlist
 
   @valid_bits [3, 4, 6, 8]
   @valid_group_sizes [32, 64, 128]
@@ -2261,4 +2272,333 @@ defmodule DarkFlameMaster.Quantization do
         raise ArgumentError, "mxfp4 QuantizedWeight must not carry biases"
     end
   end
+
+  @shortlist_min_vocab 65_536
+
+  @doc """
+  Builds a `Q2_g64_mse` coarse shortlist projection on GPU from an affine `4-bit` or `6-bit`
+  (`group_size: 64`, `:bf16` or `:f16`) rank-2 `QuantizedWeight` (`{V, K}`).
+
+  Uses the Metal 4 `dfm_m4_q{6,4}g64_to_q2g64_mse_{bf16,f16}` kernel (7-alpha midpoint/mean
+  clipping grid search + 1-step closed-form LSQ refinement, `~16.7 ms` and `151.56 MiB` for
+  `248,320 x 2048` on Apple M6).
+  """
+  @spec quantize_lm_head_q2_mse!(QuantizedWeight.t(), keyword()) :: Q2Shortlist.t()
+  def quantize_lm_head_q2_mse!(%QuantizedWeight{} = qw, opts \\ []) when is_list(opts) do
+    validate_quantized_weight!(qw)
+
+    unless qw.bits in [4, 6] and qw.group_size == 64 and qw.mode == :affine and
+             qw.type in [{:bf, 16}, {:f, 16}] and tuple_size(qw.shape) == 2 do
+      raise ArgumentError,
+            "quantize_lm_head_q2_mse!/2 requires rank-2 affine 4-bit or 6-bit group_size=64 :bf16/:f16 QuantizedWeight, " <>
+              "got bits=#{inspect(qw.bits)} group_size=#{inspect(qw.group_size)} mode=#{inspect(qw.mode)} type=#{inspect(qw.type)} shape=#{inspect(qw.shape)}"
+    end
+
+    {vocab, k} = qw.shape
+
+    unless vocab >= 1 and k >= 64 and rem(k, 64) == 0 do
+      raise ArgumentError,
+            "quantize_lm_head_q2_mse!/2 requires V >= 1 and K >= 64 divisible by 64, got {#{vocab}, #{k}}"
+    end
+
+    device_id = Keyword.get(opts, :device_id, infer_qw_device_id(qw))
+    gpu_backend = {Backend, device: :gpu, device_id: device_id}
+
+    w_t = ensure_gpu_tensor(qw.packed, gpu_backend, device_id)
+    s_t = ensure_gpu_tensor(qw.scales, gpu_backend, device_id)
+    b_t = ensure_gpu_tensor(qw.biases, gpu_backend, device_id)
+
+    %Backend{ref: w_ref} = w_t.data
+    %Backend{ref: s_ref} = s_t.data
+    %Backend{ref: b_ref} = b_t.data
+
+    num_groups = div(k, 64)
+    k_words = if qw.bits == 6, do: div(k * 6, 32), else: div(k, 8)
+    w_bytes = vocab * k_words * 4
+    sb_src_bytes = vocab * num_groups * 2
+    w2_bytes = vocab * num_groups * 16
+    sb2_bytes = vocab * num_groups * 4
+
+    kid =
+      case {qw.bits, qw.type} do
+        {6, {:bf, 16}} -> ABI.k_q6g64_to_q2g64_mse_bf16()
+        {6, {:f, 16}} -> ABI.k_q6g64_to_q2g64_mse_f16()
+        {4, {:bf, 16}} -> ABI.k_q4g64_to_q2g64_mse_bf16()
+        {4, {:f, 16}} -> ABI.k_q4g64_to_q2g64_mse_f16()
+      end
+
+    args = [
+      ABI.make_arg(ABI.space_in(), ABI.arg_read(), 0, 0, w_bytes),
+      ABI.make_arg(ABI.space_in(), ABI.arg_read(), 1, 0, sb_src_bytes),
+      ABI.make_arg(ABI.space_in(), ABI.arg_read(), 2, 0, sb_src_bytes),
+      ABI.make_arg(ABI.space_out(), ABI.arg_write(), 0, 0, w2_bytes),
+      ABI.make_arg(ABI.space_out(), ABI.arg_write(), 1, 0, sb2_bytes)
+    ]
+
+    params =
+      <<vocab::unsigned-little-32, k::unsigned-little-32, 0::unsigned-little-32,
+        0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+        0::unsigned-little-32, 0::unsigned-little-32>>
+
+    gx = div(vocab + 1, 2)
+
+    cmd =
+      ABI.pack_cmd(
+        kid,
+        ABI.no_inplace(),
+        ABI.no_alias(),
+        ABI.no_alias(),
+        0,
+        {gx, 1, 1},
+        {64, 1, 1},
+        args,
+        params
+      )
+
+    hdr =
+      <<ABI.plan_magic()::unsigned-little-32, ABI.plan_abi()::unsigned-little-32,
+        1::unsigned-little-32, ABI.plan_flag_flush()::unsigned-little-32, 0::unsigned-little-64>>
+
+    plan_bin = IO.iodata_to_binary([hdr, cmd])
+
+    {:ok, ctx} = GPU.context(device_id: device_id)
+
+    case GPU.exec_metal4(
+           ctx,
+           plan_bin,
+           [w_ref, s_ref, b_ref],
+           [w2_bytes, sb2_bytes],
+           0,
+           :device,
+           [],
+           0,
+           []
+         ) do
+      {:ok, [w2_ref, sb2_ref]} ->
+        w2_shape = {vocab, num_groups * 4}
+        sb2_shape = {vocab, num_groups * 2}
+
+        w2_t = %Nx.Tensor{
+          type: {:u, 32},
+          shape: w2_shape,
+          names: [nil, nil],
+          data: %Backend{
+            device: :gpu,
+            device_id: device_id,
+            ref: w2_ref
+          }
+        }
+
+        sb2_t = %Nx.Tensor{
+          type: {:f, 16},
+          shape: sb2_shape,
+          names: [nil, nil],
+          data: %Backend{
+            device: :gpu,
+            device_id: device_id,
+            ref: sb2_ref
+          }
+        }
+
+        %Q2Shortlist{
+          w2: w2_t,
+          sb2: sb2_t,
+          vocab_size: vocab,
+          hidden_size: k,
+          source_bits: qw.bits,
+          source_type: qw.type,
+          group_size: 64
+        }
+
+      {:error, reason} ->
+        raise RuntimeError,
+              "quantize_lm_head_q2_mse!/2 Metal 4 execution failed: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  Computes greedy decode `argmax(x @ transpose(lm_head))` via the two-pass Metal 4
+  `Q2_g64_mse` shortlist + exact `6b_g64`/`4b_g64` Top-K rerank kernel.
+
+  Strictly gated to `M == 1` (`x` shape `{1, K}` or `{K}`), affine `4-bit`/`6-bit`
+  `group_size: 64` `:bf16`/`:f16` weights, and `V >= 65_536` (unless `force: true` is passed).
+  Non-finite inputs (`NaN`, `+Inf`, `-Inf`) fail closed and return `V` (`vocab_size`), never `0`.
+
+  ## Options
+
+    * `:top_k` - shortlist rerank width in `1..128` (default `64`; `32` also supported)
+    * `:rows_per_sg` - Pass 1 rows per simdgroup in `1..128` (default `32`)
+    * `:type` - output integer type `:s64` (default) or `:u32`
+    * `:round_score` - when `true` (default), compares exact rescored logits rounded to
+      `lm_head.type` for bit-exact tie parity with dense `Quantization.matmul |> Nx.argmax`
+    * `:force` - bypass `V >= 65_536` policy threshold (intended for small synthetic tests)
+    * `:out_buf` - optional preallocated scalar `{}` tensor of matching `:type` to write
+      in place via strict buffer donation (`0` runtime GPU allocations)
+  """
+  deftransform lm_head_shortlist_argmax(x, lm_head, q2_shortlist, opts \\ []) do
+    do_lm_head_shortlist_argmax(x, lm_head, q2_shortlist, opts)
+  end
+
+  @doc false
+  def do_lm_head_shortlist_argmax(
+        %Nx.Tensor{} = x,
+        %QuantizedWeight{} = qw,
+        %Q2Shortlist{} = q2,
+        opts
+      )
+      when is_list(opts) do
+    validate_quantized_weight!(qw)
+
+    opts =
+      Keyword.validate!(opts,
+        top_k: 64,
+        rows_per_sg: 32,
+        type: :s64,
+        round_score: true,
+        force: false,
+        out_buf: nil
+      )
+
+    top_k = Keyword.fetch!(opts, :top_k)
+    rows_per_sg = Keyword.fetch!(opts, :rows_per_sg)
+    out_type = opts |> Keyword.fetch!(:type) |> Nx.Type.normalize!()
+    round_score? = Keyword.fetch!(opts, :round_score)
+    force? = Keyword.fetch!(opts, :force)
+    out_buf = Keyword.fetch!(opts, :out_buf)
+
+    unless out_type in [{:s, 64}, {:u, 32}] do
+      raise ArgumentError,
+            "lm_head_shortlist_argmax/4 :type must be :s64 or :u32, got #{inspect(out_type)}"
+    end
+
+    unless is_integer(top_k) and top_k >= 1 and top_k <= 128 do
+      raise ArgumentError,
+            "lm_head_shortlist_argmax/4 :top_k must be in 1..128, got #{inspect(top_k)}"
+    end
+
+    unless is_integer(rows_per_sg) and rows_per_sg >= 1 and rows_per_sg <= 128 do
+      raise ArgumentError,
+            "lm_head_shortlist_argmax/4 :rows_per_sg must be in 1..128, got #{inspect(rows_per_sg)}"
+    end
+
+    unless qw.bits in [4, 6] and qw.group_size == 64 and qw.mode == :affine and
+             qw.type in [{:bf, 16}, {:f, 16}] and tuple_size(qw.shape) == 2 do
+      raise ArgumentError,
+            "lm_head_shortlist_argmax/4 requires rank-2 affine 4-bit or 6-bit group_size=64 :bf16/:f16 lm_head"
+    end
+
+    {vocab, k} = qw.shape
+
+    unless q2.vocab_size == vocab and q2.hidden_size == k and q2.source_bits == qw.bits and
+             q2.source_type == qw.type and q2.group_size == 64 do
+      raise ArgumentError,
+            "lm_head_shortlist_argmax/4 Q2Shortlist metadata mismatch vs lm_head"
+    end
+
+    x_2d =
+      case x.shape do
+        {1, ^k} ->
+          x
+
+        {^k} ->
+          Nx.reshape(x, {1, k})
+
+        other ->
+          raise ArgumentError,
+                "lm_head_shortlist_argmax/4 strictly requires M == 1 ({1, #{k}} or {#{k}}), got #{inspect(other)}"
+      end
+
+    if x.type != qw.type do
+      raise ArgumentError,
+            "lm_head_shortlist_argmax/4 x dtype #{inspect(x.type)} must match lm_head dtype #{inspect(qw.type)}"
+    end
+
+    if out_buf != nil do
+      unless match?(%Nx.Tensor{shape: {}, type: ^out_type}, out_buf) do
+        raise ArgumentError,
+              "lm_head_shortlist_argmax/4 :out_buf must be a scalar {} tensor of type #{inspect(out_type)}, got #{inspect(out_buf)}"
+      end
+    end
+
+    if vocab < @shortlist_min_vocab and not force? do
+      logits = do_matmul(x_2d, qw) |> Nx.reshape({vocab})
+      Nx.argmax(logits, axis: -1, type: out_type)
+    else
+      out_tmpl = Nx.template({}, out_type)
+
+      attrs = %{
+        bits: qw.bits,
+        top_k: top_k,
+        rows_per_sg: rows_per_sg,
+        round_score?: round_score? == true
+      }
+
+      if out_buf != nil do
+        Builtin.invoke(
+          :q2_lm_head_argmax,
+          [x_2d, qw.packed, qw.scales, qw.biases, q2.w2, q2.sb2, out_buf],
+          out_tmpl,
+          attrs,
+          in_place: [{0, 6, :strict}],
+          fallback: fn x_in, wp, sp, bp, _w2, _sb2, _ob ->
+            fallback_qw = %QuantizedWeight{
+              packed: wp,
+              scales: sp,
+              biases: bp,
+              shape: {vocab, k},
+              bits: qw.bits,
+              group_size: 64,
+              mode: :affine,
+              type: qw.type
+            }
+
+            do_matmul(x_in, fallback_qw)
+            |> Nx.reshape({vocab})
+            |> Nx.argmax(axis: -1, type: out_type)
+          end
+        )
+      else
+        Builtin.invoke(
+          :q2_lm_head_argmax,
+          [x_2d, qw.packed, qw.scales, qw.biases, q2.w2, q2.sb2],
+          out_tmpl,
+          attrs,
+          fallback: fn x_in, wp, sp, bp, _w2, _sb2 ->
+            fallback_qw = %QuantizedWeight{
+              packed: wp,
+              scales: sp,
+              biases: bp,
+              shape: {vocab, k},
+              bits: qw.bits,
+              group_size: 64,
+              mode: :affine,
+              type: qw.type
+            }
+
+            do_matmul(x_in, fallback_qw)
+            |> Nx.reshape({vocab})
+            |> Nx.argmax(axis: -1, type: out_type)
+          end
+        )
+      end
+    end
+  end
+
+  defp infer_qw_device_id(%QuantizedWeight{
+         packed: %Nx.Tensor{data: %Backend{device: :gpu, device_id: id}}
+       }),
+       do: id
+
+  defp infer_qw_device_id(_), do: 0
+
+  defp ensure_gpu_tensor(
+         %Nx.Tensor{data: %Backend{device: :gpu, device_id: dev_id, ref: ref}} = t,
+         _gpu_backend,
+         device_id
+       )
+       when is_reference(ref) and dev_id == device_id,
+       do: t
+
+  defp ensure_gpu_tensor(%Nx.Tensor{} = t, gpu_backend, _device_id),
+    do: Nx.backend_copy(t, gpu_backend)
 end

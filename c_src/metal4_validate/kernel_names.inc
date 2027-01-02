@@ -397,7 +397,20 @@ static const char *const kKernelNames[] = {
     "dfm_m4_gemm_int8_nt_64x128",
     "dfm_m4_gemm_int8_nt_64x128_inplace",
     "dfm_m4_gemm_int8_nn_64x128",
-    "dfm_m4_gemm_int8_nn_64x128_inplace"
+    "dfm_m4_gemm_int8_nn_64x128_inplace",
+
+    /* 319..329: 16 KiB page-table prefault and Q2_g64_mse lm_head shortlist rerank */
+    "dfm_m4_prefault_pages",
+    "dfm_m4_q6g64_to_q2g64_mse_bf16",
+    "dfm_m4_q6g64_to_q2g64_mse_f16",
+    "dfm_m4_q4g64_to_q2g64_mse_bf16",
+    "dfm_m4_q4g64_to_q2g64_mse_f16",
+    "dfm_m4_q2_g64_pass1_top2_bf16",
+    "dfm_m4_q2_g64_pass1_top2_f16",
+    "dfm_m4_q2_pass2_rerank_w6g64_bf16",
+    "dfm_m4_q2_pass2_rerank_w6g64_f16",
+    "dfm_m4_q2_pass2_rerank_w4g64_bf16",
+    "dfm_m4_q2_pass2_rerank_w4g64_f16"
 };
 
 _Static_assert(
@@ -645,6 +658,15 @@ typedef struct {
     uint32_t rows, cols, k, splits, in_dtype, norm_mode, val_dtype, idx_dtype, cand_cap, pad0, pad1, pad2;
 } M4TopKRadixParams;
 
+typedef struct {
+    uint64_t num_pages;
+    uint32_t pad0, pad1;
+} M4PrefaultPagesParams;
+
+typedef struct {
+    uint32_t N, K, rows_per_sg, top_k, num_cands, flags, pad0, pad1;
+} M4Q2ShortlistParams;
+
 _Static_assert(sizeof(M4QmmParams) == 32, "M4QmmParams size mismatch");
 _Static_assert(sizeof(M4GemmParams) == 32, "M4GemmParams size mismatch");
 _Static_assert(sizeof(M4GemmV2Params) == 48, "M4GemmV2Params size mismatch");
@@ -696,3 +718,5 @@ _Static_assert(sizeof(M4KvCompactPathParams) == 32, "M4KvCompactPathParams size 
 _Static_assert(sizeof(M4GatedDeltaVerifyTreeParams) == 48, "M4GatedDeltaVerifyTreeParams size mismatch");
 _Static_assert(sizeof(M4GatedDeltaCommitPathParams) == 32, "M4GatedDeltaCommitPathParams size mismatch");
 _Static_assert(sizeof(M4TopKRadixParams) == 48, "M4TopKRadixParams size mismatch");
+_Static_assert(sizeof(M4PrefaultPagesParams) == 16, "M4PrefaultPagesParams size mismatch");
+_Static_assert(sizeof(M4Q2ShortlistParams) == 32, "M4Q2ShortlistParams size mismatch");

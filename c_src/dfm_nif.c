@@ -116,6 +116,7 @@ static ErlNifFunc nif_funcs[] = {
     {"gpu_event_signal", 2, nif_gpu_event_signal, 0},
     {"gpu_event_value", 1, nif_gpu_event_value, 0},
     {"gpu_stream_wait_event_async", 5, nif_gpu_stream_wait_event_async, 0},
+    {"gpu_prefault_buffers_async", 4, nif_gpu_prefault_buffers_async, 0},
     {"gpu_metal4_bridge_info", 0, nif_gpu_metal4_bridge_info, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"gpu_sync_to_seq_async", 4, nif_gpu_sync_to_seq_async, 0},
     {"gpu_clear_cache_async", 3, nif_gpu_clear_cache_async, 0},

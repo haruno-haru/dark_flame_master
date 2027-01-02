@@ -928,6 +928,91 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
     end
   end
 
+  def encode_op({:q2_lm_head_argmax, s}, ctx) do
+    n = eval_dim(s.n, ctx.dims)
+    k = eval_dim(s.k, ctx.dims)
+    rpsg = s.rows_per_sg
+    top_k = s.top_k
+
+    if n <= 0 or k < 64 or rem(k, 64) != 0 or rpsg < 1 or rpsg > 128 or top_k < 1 or top_k > 128 do
+      throw(:metal4_encode_unsupported)
+    end
+
+    x_arg = resolve_buf(s.x_id, arg_read(), ctx)
+    w_arg = resolve_buf(s.w_id, arg_read(), ctx)
+    s_arg = resolve_buf(s.s_id, arg_read(), ctx)
+    b_arg = resolve_buf(s.b_id, arg_read(), ctx)
+    w2_arg = resolve_buf(s.w2_id, arg_read(), ctx)
+    sb2_arg = resolve_buf(s.sb2_id, arg_read(), ctx)
+    out_arg = resolve_buf(s.out_id, arg_write(), ctx)
+
+    if rem(arg_offset(x_arg), 8) != 0 or rem(arg_offset(w2_arg), 16) != 0 do
+      throw(:metal4_encode_unsupported)
+    end
+
+    {gx, num_cands, cand_len, cand_stride, _tot} = Map.fetch!(ctx.q2_shortlist, s.out_id)
+    {base_off, _cap} = Map.fetch!(ctx.scratch, {:q2_shortlist_tmp, s.out_id})
+
+    cand_val_w = make_arg(space_scratch(), arg_write(), 0, base_off, cand_len)
+    cand_idx_w = make_arg(space_scratch(), arg_write(), 0, base_off + cand_stride, cand_len)
+    cand_val_r = make_arg(space_scratch(), arg_read(), 0, base_off, cand_len)
+    cand_idx_r = make_arg(space_scratch(), arg_read(), 0, base_off + cand_stride, cand_len)
+
+    p1_kid =
+      case s.type do
+        {:bf, 16} -> k_q2_g64_pass1_top2_bf16()
+        {:f, 16} -> k_q2_g64_pass1_top2_f16()
+      end
+
+    p2_kid =
+      case {s.bits, s.type} do
+        {6, {:bf, 16}} -> k_q2_pass2_rerank_w6g64_bf16()
+        {6, {:f, 16}} -> k_q2_pass2_rerank_w6g64_f16()
+        {4, {:bf, 16}} -> k_q2_pass2_rerank_w4g64_bf16()
+        {4, {:f, 16}} -> k_q2_pass2_rerank_w4g64_f16()
+      end
+
+    p1_params =
+      <<u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32, u32!(rpsg)::unsigned-little-32,
+        0::unsigned-little-32, u32!(num_cands)::unsigned-little-32, 0::unsigned-little-32,
+        0::unsigned-little-32, 0::unsigned-little-32>>
+
+    p2_flags = bit(s.out_is_s64?, 0) ||| bit(s.round_score?, 1)
+
+    p2_params =
+      <<u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32, 0::unsigned-little-32,
+        u32!(top_k)::unsigned-little-32, u32!(num_cands)::unsigned-little-32,
+        u32!(p2_flags)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
+
+    p1_cmd =
+      pack_cmd(
+        p1_kid,
+        no_inplace(),
+        no_alias(),
+        no_alias(),
+        0,
+        {gx, 1, 1},
+        {128, 1, 1},
+        [x_arg, w2_arg, sb2_arg, cand_val_w, cand_idx_w],
+        p1_params
+      )
+
+    p2_cmd =
+      pack_cmd(
+        p2_kid,
+        no_inplace(),
+        no_alias(),
+        no_alias(),
+        0,
+        {1, 1, 1},
+        {256, 1, 1},
+        [x_arg, w_arg, s_arg, b_arg, cand_val_r, cand_idx_r, out_arg],
+        p2_params
+      )
+
+    [p1_cmd, p2_cmd]
+  end
+
   defp select_qmm_kernel(
          type,
          bits,

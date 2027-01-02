@@ -1923,7 +1923,7 @@ static void test_teardown_and_atexit_drain_safety(void) {
     enif_release_resource(dm);
 
     /* Subtest 5D: ABI-24 atexit registration state + on_upgrade ABI gating (reject ABI 11..23, accept ABI 24). */
-    assert(DFM_NIF_STATE_ABI == 24u);
+    assert(DFM_NIF_STATE_ABI == 25u);
     assert(atomic_load_explicit(&rt->gpu_atexit_registered, memory_order_acquire) == 2);
     {
         ErlNifEnv *uenv = enif_alloc_env();

@@ -315,6 +315,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       qsa_sublayer: &profile_qsa_call/8,
       final_mixer_argmax: &final_mixer_argmax/4,
       final_mixer_decode_argmax: &final_mixer_decode_argmax/4,
+      final_mixer_decode_argmax_shortlist: &final_mixer_decode_argmax_shortlist/5,
       final_mixer_logits: &final_mixer_logits/4,
       final_mixer_verify_argmax: &final_mixer_verify_argmax/5
     }
@@ -1331,6 +1332,19 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     Nx.argmax(logits, axis: -1, type: :s64)
   end
 
+  defn final_mixer_decode_argmax_shortlist(h, final_hc, lm_head, shortlist, opts \\ []) do
+    mixed = gated_residual_mix(h, final_hc, opts)
+
+    Quantization.lm_head_shortlist_argmax(
+      Nx.reshape(mixed, {1, opts[:hidden_size]}),
+      lm_head,
+      shortlist,
+      top_k: opts[:shortlist_top_k],
+      force: opts[:shortlist_force?],
+      type: :s64
+    )
+  end
+
   defn final_mixer_logits(h, final_hc, lm_head, opts \\ []) do
     last_h = NN.slice_last_token(h, axis: 1)
     mixed = gated_residual_mix(last_h, final_hc, opts)
@@ -1654,6 +1668,19 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       Map.new(ple_states, fn {layer_idx, {_pc, ph}} ->
         {layer_idx, {PLE.hist_key(ph), {cfg.eos_token_id, cfg.eos_token_id}}}
       end)
+
+    if Keyword.get(opts, :prefault, true) do
+      case backend do
+        {DarkFlameMaster.Backend, b_opts} ->
+          if Keyword.get(b_opts, :device) == :gpu do
+            device_id = Keyword.get(b_opts, :device_id, 0)
+            _ = GPU.prefault_buffers([layer_states, ple_states], device_id: device_id)
+          end
+
+        _ ->
+          :ok
+      end
+    end
 
     %{
       layers: layer_states,

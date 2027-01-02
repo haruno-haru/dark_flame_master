@@ -344,6 +344,10 @@ static void init_atoms(ErlNifEnv *env) {
     g_atoms.k_probationary_bytes = enif_make_atom(env, "probationary_bytes");
     g_atoms.k_io_uring_enabled = enif_make_atom(env, "io_uring_enabled");
     g_atoms.k_io_uring_reads = enif_make_atom(env, "io_uring_reads");
+    g_atoms.k_buffers = enif_make_atom(env, "buffers");
+    g_atoms.k_pages = enif_make_atom(env, "pages");
+    g_atoms.k_bytes = enif_make_atom(env, "bytes");
+    g_atoms.k_skipped = enif_make_atom(env, "skipped");
 }
 
 static int init_resource_types(ErlNifEnv *env, int *pinned_out) {

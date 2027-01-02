@@ -17,9 +17,11 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            25u
-#define DFM_M4_BASE_KERNEL_COUNT     290u
+#define DFM_M4_BRIDGE_ABI            26u
+#define DFM_M4_BASE_KERNEL_COUNT     301u
 #define DFM_M4_M41_KERNEL_BASE       290u
+#define DFM_M4_M41_KERNEL_END        319u
+#define DFM_M4_M41_KERNEL_COUNT      (DFM_M4_M41_KERNEL_END - DFM_M4_M41_KERNEL_BASE)
 #define DFM_M4_PLAN_MAGIC            0x344D4644u /* "DFM4" */
 #define DFM_M4_PLAN_ABI              2u
 #define DFM_M4_PLAN_FLAG_FLUSH       1u
@@ -464,7 +466,20 @@ typedef enum {
     DFM_M4_K_GEMM_INT8_NN_64X128 = 317,
     DFM_M4_K_GEMM_INT8_NN_64X128_INPLACE = 318,
 
-    DFM_M4_KERNEL_COUNT = 319
+    /* 16 KiB page-table prefault and Q2_g64_mse lm_head shortlist rerank (Metal 4.0) */
+    DFM_M4_K_PREFAULT_PAGES = 319,
+    DFM_M4_K_Q6G64_TO_Q2G64_MSE_BF16 = 320,
+    DFM_M4_K_Q6G64_TO_Q2G64_MSE_F16 = 321,
+    DFM_M4_K_Q4G64_TO_Q2G64_MSE_BF16 = 322,
+    DFM_M4_K_Q4G64_TO_Q2G64_MSE_F16 = 323,
+    DFM_M4_K_Q2_G64_PASS1_TOP2_BF16 = 324,
+    DFM_M4_K_Q2_G64_PASS1_TOP2_F16 = 325,
+    DFM_M4_K_Q2_PASS2_RERANK_W6G64_BF16 = 326,
+    DFM_M4_K_Q2_PASS2_RERANK_W6G64_F16 = 327,
+    DFM_M4_K_Q2_PASS2_RERANK_W4G64_BF16 = 328,
+    DFM_M4_K_Q2_PASS2_RERANK_W4G64_F16 = 329,
+
+    DFM_M4_KERNEL_COUNT = 330
 } DfmM4KernelId;
 
 typedef struct {
@@ -800,6 +815,19 @@ int32_t dfm_m4_stream_wait_event(
     DfmM4Stream *stream,
     void *mtl_event,
     uint64_t value,
+    uint64_t *out_completed_seq
+);
+
+/*
+ * Touch one byte per 16 KiB Apple Silicon page across each bound buffer on GPU
+ * so XNU/AGX GPU IOPT page tables are wired at load time rather than Request #1.
+ */
+int32_t dfm_m4_prefault_buffers(
+    DfmM4Stream *stream,
+    const DfmM4BufBinding *bufs,
+    uint32_t num_bufs,
+    uint64_t *out_pages,
+    uint64_t *out_bytes,
     uint64_t *out_completed_seq
 );
 

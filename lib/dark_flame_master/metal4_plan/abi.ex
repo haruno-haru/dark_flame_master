@@ -715,6 +715,29 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   @k_gemm_int8_nn_64x128_inplace 318
   defmacro k_gemm_int8_nn_64x128_inplace, do: @k_gemm_int8_nn_64x128_inplace
 
+  @k_prefault_pages 319
+  defmacro k_prefault_pages, do: @k_prefault_pages
+  @k_q6g64_to_q2g64_mse_bf16 320
+  defmacro k_q6g64_to_q2g64_mse_bf16, do: @k_q6g64_to_q2g64_mse_bf16
+  @k_q6g64_to_q2g64_mse_f16 321
+  defmacro k_q6g64_to_q2g64_mse_f16, do: @k_q6g64_to_q2g64_mse_f16
+  @k_q4g64_to_q2g64_mse_bf16 322
+  defmacro k_q4g64_to_q2g64_mse_bf16, do: @k_q4g64_to_q2g64_mse_bf16
+  @k_q4g64_to_q2g64_mse_f16 323
+  defmacro k_q4g64_to_q2g64_mse_f16, do: @k_q4g64_to_q2g64_mse_f16
+  @k_q2_g64_pass1_top2_bf16 324
+  defmacro k_q2_g64_pass1_top2_bf16, do: @k_q2_g64_pass1_top2_bf16
+  @k_q2_g64_pass1_top2_f16 325
+  defmacro k_q2_g64_pass1_top2_f16, do: @k_q2_g64_pass1_top2_f16
+  @k_q2_pass2_rerank_w6g64_bf16 326
+  defmacro k_q2_pass2_rerank_w6g64_bf16, do: @k_q2_pass2_rerank_w6g64_bf16
+  @k_q2_pass2_rerank_w6g64_f16 327
+  defmacro k_q2_pass2_rerank_w6g64_f16, do: @k_q2_pass2_rerank_w6g64_f16
+  @k_q2_pass2_rerank_w4g64_bf16 328
+  defmacro k_q2_pass2_rerank_w4g64_bf16, do: @k_q2_pass2_rerank_w4g64_bf16
+  @k_q2_pass2_rerank_w4g64_f16 329
+  defmacro k_q2_pass2_rerank_w4g64_f16, do: @k_q2_pass2_rerank_w4g64_f16
+
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
 
