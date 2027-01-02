@@ -557,7 +557,7 @@ static inline void dfm_gd_store_state_tile_16x32(
 }
 
 template <typename T, bool NEEDS_ROW_SCALE>
-static inline void dfm_gd_load_kq_row_128_half(
+__attribute__((always_inline)) static inline void dfm_gd_load_kq_row_128_half(
     const device T *src,
     threadgroup half *dst,
     threadgroup float *row_scale_dst,
@@ -1198,17 +1198,19 @@ __attribute__((always_inline)) static inline void dfm_gated_delta_chunked_16b_im
             float inv_sr, s_hi_r;
             dfm_gd_pow2_scale_2half(simd_max(lm_r), inv_sr, s_hi_r);
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            float rv8[8];
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 8u; i++) rv8[i] = my_red[i * 32u + lid];
+            float4 ra = float4(my_red[0u * 32u + lid], my_red[1u * 32u + lid], my_red[2u * 32u + lid], my_red[3u * 32u + lid]) * inv_sr;
+            float4 rb = float4(my_red[4u * 32u + lid], my_red[5u * 32u + lid], my_red[6u * 32u + lid], my_red[7u * 32u + lid]) * inv_sr;
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            #pragma clang loop unroll(full)
-            for (uint i = 0u; i < 8u; i++) {
-                float sv = rv8[i] * inv_sr;
-                half hh = half(sv);
-                my_dhi[i * 32u + lid] = hh;
-                my_dlo[i * 32u + lid] = dfm_gd_half_lo_residual(sv, hh);
-            }
+            half4 rha = half4(ra);
+            half4 rhb = half4(rb);
+            my_dhi[0u * 32u + lid] = rha.x; my_dlo[0u * 32u + lid] = dfm_gd_half_lo_residual(ra.x, rha.x);
+            my_dhi[1u * 32u + lid] = rha.y; my_dlo[1u * 32u + lid] = dfm_gd_half_lo_residual(ra.y, rha.y);
+            my_dhi[2u * 32u + lid] = rha.z; my_dlo[2u * 32u + lid] = dfm_gd_half_lo_residual(ra.z, rha.z);
+            my_dhi[3u * 32u + lid] = rha.w; my_dlo[3u * 32u + lid] = dfm_gd_half_lo_residual(ra.w, rha.w);
+            my_dhi[4u * 32u + lid] = rhb.x; my_dlo[4u * 32u + lid] = dfm_gd_half_lo_residual(rb.x, rhb.x);
+            my_dhi[5u * 32u + lid] = rhb.y; my_dlo[5u * 32u + lid] = dfm_gd_half_lo_residual(rb.y, rhb.y);
+            my_dhi[6u * 32u + lid] = rhb.z; my_dlo[6u * 32u + lid] = dfm_gd_half_lo_residual(rb.z, rhb.z);
+            my_dhi[7u * 32u + lid] = rhb.w; my_dlo[7u * 32u + lid] = dfm_gd_half_lo_residual(rb.w, rhb.w);
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
             auto delta_c = op_m16.get_destination_cooperative_tensor<decltype(T_hi_t), decltype(D_hi_t), float>();
@@ -1937,6 +1939,599 @@ kernel void dfm_m4_gated_delta_packed_##SFX(                                    
 
 DEFINE_GATED_DELTA_PACKED_16B(bf16, bfloat, true)
 DEFINE_GATED_DELTA_PACKED_16B(f16,  half,   false)
+
+/* =========================================================================
+ * Two-Pass Factorized Chunked NAX Gated DeltaNet Prefill (bf16 / f16)
+ *
+ * Pass 1 (dfm_m4_gdn_precompute_{bf16,f16}): Hk-grouped 4-SG chunk precompute.
+ *   Loads and normalizes K/Q once per (b, hk, chunk), computes shared K@K^T
+ *   and Q@K^T Gram matrices once per Hk group, then computes per-Hv decay
+ *   products, T = (I + A)^{-1}, M = P * QK^T, and pre-multiplied row scales
+ *   in 2560-byte (64B-aligned) chunk records across all (T/16) * B * Hk TGs.
+ *
+ * Pass 2 (dfm_m4_gdn_scan_{bf16,f16}): BV=16, 2-SG double-buffered chunk scan.
+ *   Reads precomputed KQ and TM tensors directly from device memory (L2/SLC)
+ *   with only 4,112 B of double-buffered threadgroup memory and 2 barriers per
+ *   chunk, doubling grid parallelism across Dv/16 value tiles.
+ *
+ * Chunk TM record layout (2560 B = 1280 half = 640 float):
+ *   half  [0..255]:   T_hi (16x16)     half  [256..511]: T_lo (16x16)
+ *   half  [512..767]: M_hi (16x16)     half  [768..1023]: M_lo (16x16)
+ *   float [512..527]: beta[16]         float [528..543]: gamma[16]
+ *   float [544..559]: eta_ks[16]       float [560..575]: ks[16]
+ *   float [576..591]: gamma_qs[16]     float [592..594]: s_T, s_M, gamma_end
+ * ========================================================================= */
+
+template <typename T, bool NEEDS_ROW_SCALE>
+__attribute__((always_inline)) static inline void dfm_gdn_precompute_16b_impl(
+    const device T *q,
+    const device T *k,
+    const device uchar *g_or_a,
+    const device uchar *beta_or_b,
+    const device uchar *a_log,
+    const device T *dt_bias,
+    device half *kq_out,
+    device uchar *tm_out,
+    constant GatedDeltaParams &p,
+    threadgroup half *sm_kq,
+    threadgroup float *sm_gkk,
+    threadgroup float *sm_gqk,
+    threadgroup float *sm_T,
+    threadgroup float *sm_P,
+    threadgroup float *sm_sc,
+    uint2 tgid,
+    uint sid,
+    uint lid
+) {
+    uint c_idx = tgid.x;
+    uint bhk = tgid.y;
+    uint num_chunks = (p.t + 15u) >> 4;
+    if (c_idx >= num_chunks || ulong(bhk) >= ulong(p.b) * ulong(p.hk)) return;
+
+    uint b_idx = bhk / p.hk;
+    uint hk_idx = bhk - b_idx * p.hk;
+    uint ratio = p.hv / p.hk;
+    uint hv_base = hk_idx * ratio;
+    uint T_len = p.t;
+    uint Hk = p.hk;
+    uint Hv = p.hv;
+    uint c0 = c_idx * 16u;
+
+    bool norm_qk = (p.flags & 1u) != 0u;
+    bool decay_from_a = (p.flags & 2u) != 0u;
+    bool beta_from_b = (p.flags & 4u) != 0u;
+    bool beta_is_f32 = (p.flags & 8u) != 0u;
+    bool alog_is_f32 = (p.flags & 16u) != 0u;
+
+    float qk_rms_eps = norm_qk ? as_type<float>(p.qk_rms_eps_bits) : 0.0f;
+    float q_scale = norm_qk ? as_type<float>(p.q_scale_bits) : 1.0f;
+    float k_scale = norm_qk ? as_type<float>(p.k_scale_bits) : 1.0f;
+
+    ulong q_step = (p.q_tok_stride == 0u) ? (ulong(Hk) * 128ul) : ulong(p.q_tok_stride);
+    ulong q_base = ulong(b_idx) * ulong(T_len) * q_step + ulong(p.q_off) + ulong(hk_idx) * 128ul;
+    ulong k_step = (p.k_tok_stride == 0u) ? (ulong(Hk) * 128ul) : ulong(p.k_tok_stride);
+    ulong k_base = ulong(b_idx) * ulong(T_len) * k_step + ulong(p.k_off) + ulong(hk_idx) * 128ul;
+    ulong g_step = (p.g_tok_stride == 0u) ? ulong(Hv) : ulong(p.g_tok_stride);
+    ulong b_step = (p.beta_tok_stride == 0u) ? ulong(Hv) : ulong(p.beta_tok_stride);
+
+    threadgroup float *sm_kq_sc = sm_sc + 128u;
+    device half *kq_dst = kq_out + (ulong(bhk) * ulong(num_chunks) + ulong(c_idx)) * 4096ul;
+
+    /* Load and normalize K (rows 0..15) and Q (rows 16..31) once per Hk group. */
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 8u; j++) {
+        uint row = sid * 8u + j;
+        uint r = row & 15u;
+        bool is_q = (row >= 16u);
+        uint gt_idx = c0 + r;
+        dfm_gd_load_kq_row_128_half<T, NEEDS_ROW_SCALE>(
+            is_q ? (q + q_base + ulong(gt_idx) * q_step) : (k + k_base + ulong(gt_idx) * k_step),
+            sm_kq + row * 128u,
+            sm_kq_sc + row,
+            gt_idx < T_len,
+            norm_qk,
+            qk_rms_eps,
+            is_q ? q_scale : k_scale,
+            lid
+        );
+        reinterpret_cast<device half4 *>(kq_dst + row * 128u)[lid] =
+            reinterpret_cast<threadgroup half4 *>(sm_kq + row * 128u)[lid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* Compute shared K@K^T (SG 0) and Q@K^T (SG 1) Gram matrices once per Hk group. */
+    constexpr auto d_gram = matmul2d_descriptor(16, 16, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<d_gram, execution_simdgroup> op_gram;
+    auto KQ_t   = tensor<threadgroup half, extents<int32_t, 128, 32>, tensor_inline>(sm_kq, extents<int32_t, 128, 32>());
+    auto K_full = KQ_t.slice<128, 16>(0, 0);
+    auto Q_full = KQ_t.slice<128, 16>(0, 16);
+
+    if (sid == 0u) {
+        auto gkk = op_gram.get_destination_cooperative_tensor<decltype(K_full), decltype(K_full), float>();
+        op_gram.run(K_full, K_full, gkk);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < gkk.get_capacity(); ++i) {
+            auto idx = gkk.get_multidimensional_index(i);
+            uint col = uint(idx[0]);
+            uint row = uint(idx[1]);
+            float sc = NEEDS_ROW_SCALE ? (sm_kq_sc[row] * sm_kq_sc[col]) : 1.0f;
+            sm_gkk[row * 16u + col] = (col < row) ? (gkk[i] * sc) : 0.0f;
+        }
+    } else if (sid == 1u) {
+        auto gqk = op_gram.get_destination_cooperative_tensor<decltype(Q_full), decltype(K_full), float>();
+        op_gram.run(Q_full, K_full, gqk);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < gqk.get_capacity(); ++i) {
+            auto idx = gqk.get_multidimensional_index(i);
+            uint col = uint(idx[0]);
+            uint row = uint(idx[1]);
+            float sc = NEEDS_ROW_SCALE ? (sm_kq_sc[16u + row] * sm_kq_sc[col]) : 1.0f;
+            sm_gqk[row * 16u + col] = (col <= row) ? (gqk[i] * sc) : 0.0f;
+        }
+    }
+
+    for (uint rr = 0u; rr < ratio; rr += 2u) {
+        if (sid >= 2u) {
+            uint h_slot = sid - 2u;
+            uint r_off = rr + h_slot;
+            if (r_off < ratio) {
+                uint hv_idx = hv_base + r_off;
+                float alog_f = dfm_gd_load_alog<T>(a_log, hv_idx, decay_from_a, alog_is_f32);
+                float dt_b = decay_from_a ? float(dt_bias[hv_idx]) : 0.0f;
+                ulong g_base = ulong(b_idx) * ulong(T_len) * g_step + ulong(p.g_off) + ulong(hv_idx);
+                ulong b_base = ulong(b_idx) * ulong(T_len) * b_step + ulong(p.beta_off) + ulong(hv_idx);
+                uint r = lid;
+                uint gt_idx = c0 + r;
+                bool in_chunk = (r < 16u) && (gt_idx < T_len);
+                float gv = in_chunk
+                    ? dfm_gd_compute_g_pre<T>(g_or_a, g_base + ulong(gt_idx) * g_step, alog_f, dt_b, decay_from_a)
+                    : 1.0f;
+                float bv = in_chunk
+                    ? dfm_gd_compute_beta<T>(beta_or_b, b_base + ulong(gt_idx) * b_step, beta_from_b, beta_is_f32)
+                    : 0.0f;
+                threadgroup float *my_sc = sm_sc + h_slot * 64u;
+                threadgroup float *my_P  = sm_P  + h_slot * 256u;
+                if (r < 16u) {
+                    my_sc[r] = gv;
+                    my_sc[16u + r] = bv;
+                }
+                float g0 = simd_broadcast(gv, 0);
+                float pa = 1.0f;
+                for (uint i = 0u; i < 16u; i++) {
+                    float gi = simd_broadcast(gv, i);
+                    float pv = 0.0f;
+                    if (i == r) {
+                        pa = 1.0f;
+                        pv = 1.0f;
+                    } else if (i > r) {
+                        pa *= gi;
+                        pv = pa;
+                    }
+                    if (r < 16u) {
+                        my_P[i * 16u + r] = pv;
+                        if (r == 0u) my_sc[32u + i] = g0 * pa;
+                    }
+                }
+                if (r < 16u) my_sc[48u + r] = pa;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint h_slot = sid >> 1;
+        bool is_M = (sid & 1u) != 0u;
+        uint r_off = rr + h_slot;
+        if (r_off < ratio) {
+            uint hv_idx = hv_base + r_off;
+            uint n = b_idx * Hv + hv_idx;
+            device uchar *tm_base = tm_out + (ulong(n) * ulong(num_chunks) + ulong(c_idx)) * 2560ul;
+            device half  *tm_h = reinterpret_cast<device half *>(tm_base);
+            device float *tm_f = reinterpret_cast<device float *>(tm_base);
+            threadgroup float *my_sc = sm_sc + h_slot * 64u;
+            threadgroup float *my_P  = sm_P  + h_slot * 256u;
+            if (!is_M) {
+                threadgroup float *my_T = sm_T + h_slot * 256u;
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 8u; i++) {
+                    uint idx_lin = i * 32u + lid;
+                    uint row = idx_lin >> 4;
+                    my_T[idx_lin] = my_sc[16u + row] * my_P[idx_lin] * sm_gkk[idx_lin];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                dfm_gd_invert_unit_lower_16(my_T, lid);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                float4 va = float4(my_T[0u * 32u + lid], my_T[1u * 32u + lid], my_T[2u * 32u + lid], my_T[3u * 32u + lid]);
+                float4 vb = float4(my_T[4u * 32u + lid], my_T[5u * 32u + lid], my_T[6u * 32u + lid], my_T[7u * 32u + lid]);
+                float4 ma = max(fabs(va), fabs(vb));
+                float lm = max(max(ma.x, ma.y), max(ma.z, ma.w));
+                float inv_s, s_hi;
+                dfm_gd_pow2_scale_2half(simd_max(lm), inv_s, s_hi);
+                va *= inv_s;
+                vb *= inv_s;
+                half4 ha = half4(va);
+                half4 hb = half4(vb);
+                tm_h[0u * 32u + lid] = ha.x; tm_h[256u + 0u * 32u + lid] = dfm_gd_half_lo_residual(va.x, ha.x);
+                tm_h[1u * 32u + lid] = ha.y; tm_h[256u + 1u * 32u + lid] = dfm_gd_half_lo_residual(va.y, ha.y);
+                tm_h[2u * 32u + lid] = ha.z; tm_h[256u + 2u * 32u + lid] = dfm_gd_half_lo_residual(va.z, ha.z);
+                tm_h[3u * 32u + lid] = ha.w; tm_h[256u + 3u * 32u + lid] = dfm_gd_half_lo_residual(va.w, ha.w);
+                tm_h[4u * 32u + lid] = hb.x; tm_h[256u + 4u * 32u + lid] = dfm_gd_half_lo_residual(vb.x, hb.x);
+                tm_h[5u * 32u + lid] = hb.y; tm_h[256u + 5u * 32u + lid] = dfm_gd_half_lo_residual(vb.y, hb.y);
+                tm_h[6u * 32u + lid] = hb.z; tm_h[256u + 6u * 32u + lid] = dfm_gd_half_lo_residual(vb.z, hb.z);
+                tm_h[7u * 32u + lid] = hb.w; tm_h[256u + 7u * 32u + lid] = dfm_gd_half_lo_residual(vb.w, hb.w);
+                if (lid < 16u) {
+                    float ks_v = NEEDS_ROW_SCALE ? sm_kq_sc[lid] : 1.0f;
+                    float qs_v = NEEDS_ROW_SCALE ? sm_kq_sc[16u + lid] : 1.0f;
+                    tm_f[512u + lid] = my_sc[16u + lid];
+                    tm_f[528u + lid] = my_sc[32u + lid];
+                    tm_f[544u + lid] = my_sc[48u + lid] * ks_v;
+                    tm_f[560u + lid] = ks_v;
+                    tm_f[576u + lid] = my_sc[32u + lid] * qs_v;
+                }
+                if (lid == 0u) {
+                    tm_f[592u] = s_hi;
+                    tm_f[594u] = my_sc[32u + 15u];
+                }
+            } else {
+                float4 va = float4(
+                    my_P[0u * 32u + lid] * sm_gqk[0u * 32u + lid],
+                    my_P[1u * 32u + lid] * sm_gqk[1u * 32u + lid],
+                    my_P[2u * 32u + lid] * sm_gqk[2u * 32u + lid],
+                    my_P[3u * 32u + lid] * sm_gqk[3u * 32u + lid]
+                );
+                float4 vb = float4(
+                    my_P[4u * 32u + lid] * sm_gqk[4u * 32u + lid],
+                    my_P[5u * 32u + lid] * sm_gqk[5u * 32u + lid],
+                    my_P[6u * 32u + lid] * sm_gqk[6u * 32u + lid],
+                    my_P[7u * 32u + lid] * sm_gqk[7u * 32u + lid]
+                );
+                float4 ma = max(fabs(va), fabs(vb));
+                float lm = max(max(ma.x, ma.y), max(ma.z, ma.w));
+                float inv_s, s_hi;
+                dfm_gd_pow2_scale_2half(simd_max(lm), inv_s, s_hi);
+                va *= inv_s;
+                vb *= inv_s;
+                half4 ha = half4(va);
+                half4 hb = half4(vb);
+                tm_h[512u + 0u * 32u + lid] = ha.x; tm_h[768u + 0u * 32u + lid] = dfm_gd_half_lo_residual(va.x, ha.x);
+                tm_h[512u + 1u * 32u + lid] = ha.y; tm_h[768u + 1u * 32u + lid] = dfm_gd_half_lo_residual(va.y, ha.y);
+                tm_h[512u + 2u * 32u + lid] = ha.z; tm_h[768u + 2u * 32u + lid] = dfm_gd_half_lo_residual(va.z, ha.z);
+                tm_h[512u + 3u * 32u + lid] = ha.w; tm_h[768u + 3u * 32u + lid] = dfm_gd_half_lo_residual(va.w, ha.w);
+                tm_h[512u + 4u * 32u + lid] = hb.x; tm_h[768u + 4u * 32u + lid] = dfm_gd_half_lo_residual(vb.x, hb.x);
+                tm_h[512u + 5u * 32u + lid] = hb.y; tm_h[768u + 5u * 32u + lid] = dfm_gd_half_lo_residual(vb.y, hb.y);
+                tm_h[512u + 6u * 32u + lid] = hb.z; tm_h[768u + 6u * 32u + lid] = dfm_gd_half_lo_residual(vb.z, hb.z);
+                tm_h[512u + 7u * 32u + lid] = hb.w; tm_h[768u + 7u * 32u + lid] = dfm_gd_half_lo_residual(vb.w, hb.w);
+                if (lid == 0u) tm_f[593u] = s_hi;
+            }
+        }
+        if (rr + 2u < ratio) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+template <typename T>
+__attribute__((always_inline)) static inline void dfm_gdn_scan_16b_impl(
+    device half *kq_in,
+    device uchar *tm_in,
+    const device T *v,
+    device float *state_rw,
+    device T *y,
+    constant GatedDeltaParams &p,
+    threadgroup float *sm_red_all,
+    uint2 tgid,
+    uint sid,
+    uint lid
+) {
+    uint n = tgid.y;
+    uint Dv = p.dv;
+    uint dv0 = tgid.x * 16u;
+    if (ulong(n) >= ulong(p.b) * ulong(p.hv) || dv0 >= Dv) return;
+
+    uint b_idx = n / p.hv;
+    uint hv_idx = n - b_idx * p.hv;
+    uint hk_idx = hv_idx / (p.hv / p.hk);
+    uint T_len = p.t;
+    uint Hk = p.hk;
+    uint Hv = p.hv;
+    uint num_chunks = (T_len + 15u) >> 4;
+
+    uint sg_k = sid & 1u;
+    uint kbase = sg_k * 64u;
+
+    ulong v_step = (p.v_tok_stride == 0u) ? (ulong(Hv) * ulong(Dv)) : ulong(p.v_tok_stride);
+    ulong v_base = ulong(b_idx) * ulong(T_len) * v_step + ulong(p.v_off) + ulong(hv_idx) * ulong(Dv) + ulong(dv0);
+    ulong y_step = ulong(Hv) * ulong(Dv);
+    ulong y_base = (ulong(b_idx) * ulong(T_len) * ulong(Hv) + ulong(hv_idx)) * ulong(Dv) + ulong(dv0);
+    device float *st_sg = state_rw + (ulong(n) * ulong(Dv) + ulong(dv0)) * 128ul + ulong(kbase);
+
+    device half  *kq_head = kq_in + (ulong(b_idx) * ulong(Hk) + ulong(hk_idx)) * ulong(num_chunks) * 4096ul;
+    device uchar *tm_head = tm_in + ulong(n) * ulong(num_chunks) * 2560ul;
+
+    constexpr auto d_rd  = matmul2d_descriptor(32, 16, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto d_upd = matmul2d_descriptor(32, 16, 16, true,  false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto d_m16 = matmul2d_descriptor(16, 16, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<d_rd,  execution_simdgroup> op_rd;
+    matmul2d<d_upd, execution_simdgroup> op_upd;
+    matmul2d<d_m16, execution_simdgroup> op_m16;
+
+    auto KQ_dummy = tensor<device half, extents<int32_t, 128, 32>, tensor_inline>(kq_head, extents<int32_t, 128, 32>());
+    auto K0_dummy = KQ_dummy.slice<32, 16>(int32_t(kbase + 0u), 0);
+    auto D_dummy  = tensor<threadgroup half, extents<int32_t, 16, 16>, tensor_inline>(reinterpret_cast<threadgroup half *>(sm_red_all), extents<int32_t, 16, 16>());
+    auto S0 = op_upd.get_destination_cooperative_tensor<decltype(K0_dummy), decltype(D_dummy), float>();
+    auto S1 = op_upd.get_destination_cooperative_tensor<decltype(K0_dummy), decltype(D_dummy), float>();
+
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < S0.get_capacity(); ++i) {
+        auto idx = S0.get_multidimensional_index(i);
+        S0[i] = st_sg[ulong(uint(idx[0])) * 128ul + ulong(uint(idx[1]))];
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < S1.get_capacity(); ++i) {
+        auto idx = S1.get_multidimensional_index(i);
+        S1[i] = st_sg[ulong(uint(idx[0])) * 128ul + 32ul + ulong(uint(idx[1]))];
+    }
+
+    threadgroup float *sm_s_dk = sm_red_all + 1024u;
+
+    for (uint c_idx = 0u; c_idx < num_chunks; c_idx++) {
+        uint buf = c_idx & 1u;
+        threadgroup float *my_red = sm_red_all + buf * 512u;
+        auto HKQ_my = tensor<threadgroup float, extents<int32_t, 16, 32>, tensor_inline>(my_red, extents<int32_t, 16, 32>());
+        threadgroup half *my_dhi = reinterpret_cast<threadgroup half *>(my_red);
+        threadgroup half *my_dlo = my_dhi + 256u;
+        auto D_hi_t = tensor<threadgroup half, extents<int32_t, 16, 16>, tensor_inline>(my_dhi, extents<int32_t, 16, 16>());
+        auto D_lo_t = tensor<threadgroup half, extents<int32_t, 16, 16>, tensor_inline>(my_dlo, extents<int32_t, 16, 16>());
+
+        uint c0 = c_idx * 16u;
+        device half  *kq_c = kq_head + ulong(c_idx) * 4096ul;
+        device uchar *tm_c = tm_head + ulong(c_idx) * 2560ul;
+        device half  *tm_h = reinterpret_cast<device half *>(tm_c);
+        device float *tm_f = reinterpret_cast<device float *>(tm_c);
+
+        auto KQ_t  = tensor<device half, extents<int32_t, 128, 32>, tensor_inline>(kq_c, extents<int32_t, 128, 32>());
+        auto K0_s  = KQ_t.slice<32, 16>(int32_t(kbase + 0u),  0);
+        auto K1_s  = KQ_t.slice<32, 16>(int32_t(kbase + 32u), 0);
+        auto KQ0_s = KQ_t.slice<32, 32>(int32_t(kbase + 0u),  0);
+        auto KQ1_s = KQ_t.slice<32, 32>(int32_t(kbase + 32u), 0);
+
+        float lm_s = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < S0.get_capacity(); ++i) {
+            lm_s = max(lm_s, max(fabs(S0[i]), fabs(S1[i])));
+        }
+        float inv_ss, s_hi_s;
+        dfm_gd_pow2_scale_2half(simd_max(lm_s), inv_ss, s_hi_s);
+
+        auto r_hi = op_rd.get_right_input_cooperative_tensor<half, half, float>();
+        auto r_lo = op_rd.get_right_input_cooperative_tensor<half, half, float>();
+        auto hkq_hi = op_rd.get_destination_cooperative_tensor<decltype(KQ0_s), decltype(r_hi), float>();
+        auto hkq_lo = op_rd.get_destination_cooperative_tensor<decltype(KQ0_s), decltype(r_hi), float>();
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < hkq_hi.get_capacity(); ++i) {
+            hkq_hi[i] = 0.0f;
+            hkq_lo[i] = 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < S0.get_capacity(); ++i) {
+            float sv = S0[i] * inv_ss;
+            half hh = half(sv);
+            r_hi[i] = hh;
+            r_lo[i] = dfm_gd_half_lo_residual(sv, hh);
+        }
+        op_rd.run(KQ0_s, r_hi, hkq_hi);
+        op_rd.run(KQ0_s, r_lo, hkq_lo);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < S1.get_capacity(); ++i) {
+            float sv = S1[i] * inv_ss;
+            half hh = half(sv);
+            r_hi[i] = hh;
+            r_lo[i] = dfm_gd_half_lo_residual(sv, hh);
+        }
+        op_rd.run(KQ1_s, r_hi, hkq_hi);
+        op_rd.run(KQ1_s, r_lo, hkq_lo);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < hkq_hi.get_capacity(); ++i) {
+            hkq_hi[i] = fma(hkq_lo[i], 1.0f / 2048.0f, hkq_hi[i]) * s_hi_s;
+        }
+        if (sg_k == 1u) {
+            hkq_hi.store(HKQ_my);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg_k == 0u) {
+            float lm_r = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < hkq_hi.get_capacity(); ++i) {
+                auto idx = hkq_hi.get_multidimensional_index(i);
+                uint row = uint(idx[1]);
+                uint col = uint(idx[0]);
+                if (row < 16u) {
+                    float hk_tot = (hkq_hi[i] + my_red[row * 16u + col]) * tm_f[560u + row];
+                    uint gt_idx = c0 + row;
+                    float vv = (gt_idx < T_len) ? float(v[v_base + ulong(gt_idx) * v_step + col]) : 0.0f;
+                    float rv = tm_f[512u + row] * (vv - tm_f[528u + row] * hk_tot);
+                    my_red[row * 16u + col] = rv;
+                    lm_r = max(lm_r, fabs(rv));
+                } else {
+                    uint r = row - 16u;
+                    my_red[256u + r * 16u + col] = tm_f[576u + r] * (hkq_hi[i] + my_red[256u + r * 16u + col]);
+                }
+            }
+            float inv_sr, s_hi_r;
+            dfm_gd_pow2_scale_2half(simd_max(lm_r), inv_sr, s_hi_r);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            float4 ra = float4(my_red[0u * 32u + lid], my_red[1u * 32u + lid], my_red[2u * 32u + lid], my_red[3u * 32u + lid]) * inv_sr;
+            float4 rb = float4(my_red[4u * 32u + lid], my_red[5u * 32u + lid], my_red[6u * 32u + lid], my_red[7u * 32u + lid]) * inv_sr;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            half4 rha = half4(ra);
+            half4 rhb = half4(rb);
+            my_dhi[0u * 32u + lid] = rha.x; my_dlo[0u * 32u + lid] = dfm_gd_half_lo_residual(ra.x, rha.x);
+            my_dhi[1u * 32u + lid] = rha.y; my_dlo[1u * 32u + lid] = dfm_gd_half_lo_residual(ra.y, rha.y);
+            my_dhi[2u * 32u + lid] = rha.z; my_dlo[2u * 32u + lid] = dfm_gd_half_lo_residual(ra.z, rha.z);
+            my_dhi[3u * 32u + lid] = rha.w; my_dlo[3u * 32u + lid] = dfm_gd_half_lo_residual(ra.w, rha.w);
+            my_dhi[4u * 32u + lid] = rhb.x; my_dlo[4u * 32u + lid] = dfm_gd_half_lo_residual(rb.x, rhb.x);
+            my_dhi[5u * 32u + lid] = rhb.y; my_dlo[5u * 32u + lid] = dfm_gd_half_lo_residual(rb.y, rhb.y);
+            my_dhi[6u * 32u + lid] = rhb.z; my_dlo[6u * 32u + lid] = dfm_gd_half_lo_residual(rb.z, rhb.z);
+            my_dhi[7u * 32u + lid] = rhb.w; my_dlo[7u * 32u + lid] = dfm_gd_half_lo_residual(rb.w, rhb.w);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            auto T_hi_t = tensor<device half, extents<int32_t, 16, 16>, tensor_inline>(tm_h + 0u,   extents<int32_t, 16, 16>());
+            auto T_lo_t = tensor<device half, extents<int32_t, 16, 16>, tensor_inline>(tm_h + 256u, extents<int32_t, 16, 16>());
+            auto M_hi_t = tensor<device half, extents<int32_t, 16, 16>, tensor_inline>(tm_h + 512u, extents<int32_t, 16, 16>());
+            auto M_lo_t = tensor<device half, extents<int32_t, 16, 16>, tensor_inline>(tm_h + 768u, extents<int32_t, 16, 16>());
+
+            auto delta_c = op_m16.get_destination_cooperative_tensor<decltype(T_hi_t), decltype(D_hi_t), float>();
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < delta_c.get_capacity(); ++i) delta_c[i] = 0.0f;
+            op_m16.run(T_hi_t, D_lo_t, delta_c);
+            op_m16.run(T_lo_t, D_hi_t, delta_c);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < delta_c.get_capacity(); ++i) delta_c[i] *= (1.0f / 2048.0f);
+            op_m16.run(T_hi_t, D_hi_t, delta_c);
+            float t_r_scale = tm_f[592u] * s_hi_r;
+            float lm_d = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < delta_c.get_capacity(); ++i) {
+                float dv = delta_c[i] * t_r_scale;
+                delta_c[i] = dv;
+                lm_d = max(lm_d, fabs(dv));
+            }
+            float inv_sd, s_hi_d;
+            dfm_gd_pow2_scale_2half(simd_max(lm_d), inv_sd, s_hi_d);
+
+            auto r16_hi = op_m16.get_right_input_cooperative_tensor<half, half, float>();
+            auto r16_lo = op_m16.get_right_input_cooperative_tensor<half, half, float>();
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < delta_c.get_capacity(); ++i) {
+                float sv = delta_c[i] * inv_sd;
+                half hh = half(sv);
+                r16_hi[i] = hh;
+                r16_lo[i] = dfm_gd_half_lo_residual(sv, hh);
+            }
+            auto y_intra = op_m16.get_destination_cooperative_tensor<decltype(M_hi_t), decltype(r16_hi), float>();
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < y_intra.get_capacity(); ++i) y_intra[i] = 0.0f;
+            op_m16.run(M_hi_t, r16_lo, y_intra);
+            op_m16.run(M_lo_t, r16_hi, y_intra);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < y_intra.get_capacity(); ++i) y_intra[i] *= (1.0f / 2048.0f);
+            op_m16.run(M_hi_t, r16_hi, y_intra);
+            float m_d_scale = tm_f[593u] * s_hi_d;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < y_intra.get_capacity(); ++i) {
+                auto idx = y_intra.get_multidimensional_index(i);
+                uint r = uint(idx[1]);
+                uint c = uint(idx[0]);
+                if (c0 + r < T_len) {
+                    y[y_base + ulong(c0 + r) * y_step + c] =
+                        T(fma(y_intra[i], m_d_scale, my_red[256u + r * 16u + c]));
+                }
+            }
+
+            float lm_dk = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < delta_c.get_capacity(); ++i) {
+                auto idx = delta_c.get_multidimensional_index(i);
+                uint r = uint(idx[1]);
+                float dkv = delta_c[i] * tm_f[544u + r];
+                delta_c[i] = dkv;
+                lm_dk = max(lm_dk, fabs(dkv));
+            }
+            float inv_sdk, s_hi_dk;
+            dfm_gd_pow2_scale_2half(simd_max(lm_dk), inv_sdk, s_hi_dk);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < delta_c.get_capacity(); ++i) {
+                auto idx = delta_c.get_multidimensional_index(i);
+                uint r = uint(idx[1]);
+                uint c = uint(idx[0]);
+                float sv = delta_c[i] * inv_sdk;
+                half hh = half(sv);
+                my_dhi[r * 16u + c] = hh;
+                my_dlo[r * 16u + c] = dfm_gd_half_lo_residual(sv, hh);
+            }
+            if (lid == 0u) sm_s_dk[buf] = s_hi_dk;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float gamma_end = tm_f[594u];
+        float s_hi_dk = sm_s_dk[buf];
+        auto u = op_upd.get_destination_cooperative_tensor<decltype(K0_s), decltype(D_hi_t), float>();
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < u.get_capacity(); ++i) u[i] = 0.0f;
+        op_upd.run(K0_s, D_lo_t, u);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < u.get_capacity(); ++i) u[i] *= (1.0f / 2048.0f);
+        op_upd.run(K0_s, D_hi_t, u);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < S0.get_capacity(); ++i) S0[i] = fma(S0[i], gamma_end, u[i] * s_hi_dk);
+
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < u.get_capacity(); ++i) u[i] = 0.0f;
+        op_upd.run(K1_s, D_lo_t, u);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < u.get_capacity(); ++i) u[i] *= (1.0f / 2048.0f);
+        op_upd.run(K1_s, D_hi_t, u);
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < S1.get_capacity(); ++i) S1[i] = fma(S1[i], gamma_end, u[i] * s_hi_dk);
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < S0.get_capacity(); ++i) {
+        auto idx = S0.get_multidimensional_index(i);
+        st_sg[ulong(uint(idx[0])) * 128ul + ulong(uint(idx[1]))] = S0[i];
+    }
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < S1.get_capacity(); ++i) {
+        auto idx = S1.get_multidimensional_index(i);
+        st_sg[ulong(uint(idx[0])) * 128ul + 32ul + ulong(uint(idx[1]))] = S1[i];
+    }
+}
+
+#define DEFINE_GDN_PRECOMPUTE_16B(SFX, T, NEEDS_ROW_SCALE)                                \
+kernel void dfm_m4_gdn_precompute_##SFX(                                                  \
+    const device T *q [[buffer(0)]],                                                      \
+    const device T *k [[buffer(1)]],                                                      \
+    const device uchar *g_or_a [[buffer(2)]],                                             \
+    const device uchar *beta_or_b [[buffer(3)]],                                          \
+    const device uchar *a_log [[buffer(4)]],                                              \
+    const device T *dt_bias [[buffer(5)]],                                                \
+    device half *kq_out [[buffer(6)]],                                                    \
+    device uchar *tm_out [[buffer(7)]],                                                   \
+    constant GatedDeltaParams &p [[buffer(8)]],                                           \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    alignas(16) threadgroup half  sm_kq[32 * 128];                                        \
+    alignas(16) threadgroup float sm_gkk[256];                                            \
+    alignas(16) threadgroup float sm_gqk[256];                                            \
+    alignas(16) threadgroup float sm_T[2 * 256];                                          \
+    alignas(16) threadgroup float sm_P[2 * 256];                                          \
+    threadgroup float sm_sc[2 * 64 + 32];                                                 \
+    dfm_gdn_precompute_16b_impl<T, NEEDS_ROW_SCALE>(                                      \
+        q, k, g_or_a, beta_or_b, a_log, dt_bias, kq_out, tm_out, p,                       \
+        sm_kq, sm_gkk, sm_gqk, sm_T, sm_P, sm_sc, tgid, sid, lid                          \
+    );                                                                                    \
+}
+
+DEFINE_GDN_PRECOMPUTE_16B(bf16, bfloat, true)
+DEFINE_GDN_PRECOMPUTE_16B(f16,  half,   false)
+
+#define DEFINE_GDN_SCAN_16B(SFX, T)                                                       \
+kernel void dfm_m4_gdn_scan_##SFX(                                                        \
+    device half *kq_in [[buffer(0)]],                                                     \
+    device uchar *tm_in [[buffer(1)]],                                                    \
+    const device T *v [[buffer(2)]],                                                      \
+    device float *state_rw [[buffer(3)]],                                                 \
+    device T *y [[buffer(4)]],                                                            \
+    constant GatedDeltaParams &p [[buffer(5)]],                                           \
+    uint2 tgid [[threadgroup_position_in_grid]],                                          \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    alignas(16) threadgroup float sm_red[1024 + 4];                                       \
+    dfm_gdn_scan_16b_impl<T>(kq_in, tm_in, v, state_rw, y, p, sm_red, tgid, sid, lid);    \
+}
+
+DEFINE_GDN_SCAN_16B(bf16, bfloat)
+DEFINE_GDN_SCAN_16B(f16,  half)
 
 kernel void dfm_m4_gated_delta_packed_f32(
     const device float *q [[buffer(0)]],

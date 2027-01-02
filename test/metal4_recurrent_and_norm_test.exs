@@ -1284,7 +1284,8 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
           i0 = GPU.metal4_bridge_info().dispatch_count
           {y_g, st_g} = c.(q_g, k_g, v_g, g_g, b_g, st_don)
           assert ptr_of(st_g) == st_addr
-          assert GPU.metal4_bridge_info().dispatch_count - i0 == 1
+          exp_dispatches = if(type in [{:bf, 16}, {:f, 16}] and rem(dv, 16) == 0, do: 2, else: 1)
+          assert GPU.metal4_bridge_info().dispatch_count - i0 == exp_dispatches
 
           y_tol = if(type == {:f, 32}, do: 1.0e-5, else: 2.0e-2)
           st_tol = if(type == {:f, 32}, do: 1.0e-5, else: 2.0e-3)
@@ -2313,6 +2314,94 @@ defmodule DarkFlameMaster.Metal4RecurrentAndNormTest do
         assert_allclose(got_kn, ref_kn, {:bf, 16})
         assert max_abs_diff(got_mq, ref_mq) == 0.0
         assert_allclose(got_kcs, ref_kcs, {:bf, 16})
+      end
+    end
+
+    @tag :gpu
+    test "two-pass factorized GDN prefill matches single-pass bitwise and CPU reference across shapes and ratios" do
+      if metal4_enabled?() do
+        alias DarkFlameMaster.Metal4Plan.Inspect
+
+        prev_env = System.get_env("DFM_M4_GDN_2PASS")
+
+        try do
+          for {type, b, t, hk, hv, dv, from_ab?} <- [
+                {{:bf, 16}, 1, 33, 2, 4, 32, true},
+                {{:bf, 16}, 2, 64, 2, 6, 48, true},
+                {{:bf, 16}, 1, 128, 4, 4, 64, false},
+                {{:f, 16}, 1, 49, 2, 4, 32, true},
+                {{:f, 16}, 2, 32, 2, 8, 16, false}
+              ] do
+            q = aperiodic_tensor({b, t, hk, 128}, type, 4101 + t + hv, 0.25)
+            k = aperiodic_tensor({b, t, hk, 128}, type, 4102 + t + hv, 0.25)
+            v = aperiodic_tensor({b, t, hv, dv}, type, 4103 + t + hv, 0.3)
+            st = aperiodic_tensor({b, hv, dv, 128}, {:f, 32}, 4104 + t + hv, 0.15)
+
+            {fun, args, exp_kids} =
+              if from_ab? do
+                a =
+                  aperiodic_tensor({b, t, hv}, type, 4105 + t, 0.4)
+                  |> Nx.subtract(Nx.tensor(1.5, type: type))
+
+                b_in = aperiodic_tensor({b, t, hv}, type, 4106 + t, 0.5)
+                al = aperiodic_tensor({hv}, {:f, 32}, 4107 + hv, 0.4) |> Nx.subtract(1.0)
+                dt = aperiodic_tensor({hv}, type, 4108 + hv, 0.1)
+
+                f = fn qq, kk, vv, aa, bb, alog, dtb, s0 ->
+                  Recurrence.gated_delta_from_ab(qq, kk, vv, aa, bb, alog, dtb, s0,
+                    normalize_qk: true,
+                    eps: 1.0e-6
+                  )
+                end
+
+                kids = if type == {:bf, 16}, do: [340, 342], else: [341, 343]
+                {f, [q, k, v, a, b_in, al, dt, st], kids}
+              else
+                g = aperiodic_tensor({b, t, hv}, {:f, 32}, 4109 + t, 0.35) |> Nx.add(0.55)
+
+                bt =
+                  aperiodic_tensor({b, t, hv}, type, 4110 + t, 0.3)
+                  |> Nx.add(Nx.tensor(0.5, type: type))
+
+                f = fn qq, kk, vv, gg, bb, s0 ->
+                  Recurrence.gated_delta(qq, kk, vv, gg, bb, s0)
+                end
+
+                kids = if type == {:bf, 16}, do: [340, 342], else: [341, 343]
+                {f, [q, k, v, g, bt, st], kids}
+              end
+
+            System.delete_env("DFM_M4_GDN_2PASS")
+            in_ts = tmpls(Enum.slice(args, 0..-2//1)) ++ [don_t(st)]
+            {graph, _} = Dynamic.build_graph(fun, in_ts, device: :gpu)
+            {:ok, plan} = Metal4Plan.compile(graph)
+            {:ok, bin2, _scr} = Metal4Plan.encode(plan, {})
+            {:ok, info2} = Inspect.inspect_plan(bin2)
+            kids2 = Enum.map(info2.commands, & &1.kernel_id)
+            assert Enum.all?(exp_kids, &(&1 in kids2))
+
+            {ref_y, ref_st} = apply(fun, args)
+            c2 = compile_m4(fun, in_ts)
+            g_inputs = gpu_list(Enum.slice(args, 0..-2//1))
+            {y2, st2} = apply(c2, g_inputs ++ [Nx.donatable(to_gpu(st))])
+
+            assert_allclose(y2, ref_y, type)
+            assert max_abs_diff(st2, ref_st) <= if(from_ab?, do: 5.0e-3, else: 1.0e-4)
+
+            # Bitwise parity against single-pass packed kernel when Dv % 32 == 0
+            if rem(dv, 32) == 0 do
+              System.put_env("DFM_M4_GDN_2PASS", "0")
+              c1 = compile_m4(fun, in_ts)
+              {y1, st1} = apply(c1, g_inputs ++ [Nx.donatable(to_gpu(st))])
+              assert max_abs_diff(y2, y1) == 0.0
+              assert max_abs_diff(st2, st1) == 0.0
+            end
+          end
+        after
+          if is_nil(prev_env),
+            do: System.delete_env("DFM_M4_GDN_2PASS"),
+            else: System.put_env("DFM_M4_GDN_2PASS", prev_env)
+        end
       end
     end
   end

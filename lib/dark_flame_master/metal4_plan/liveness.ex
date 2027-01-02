@@ -265,6 +265,9 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   defp op_ephemeral_def({:q2_lm_head_argmax, s}) when is_map(s),
     do: {:ok, {:q2_shortlist_tmp, Map.fetch!(s, :out_id)}}
 
+  defp op_ephemeral_def({:gated_delta_step, s}) when is_map(s),
+    do: {:ok, {:gdn_chunk_tmp, Map.fetch!(s, :y_id)}}
+
   defp op_ephemeral_def(_op), do: :none
 
   defp op_ephemeral_use({tag, s}) when tag in [:gather_qmm, :gather_qmm_glu] and is_map(s) do
@@ -327,6 +330,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
           {:gemm_mixed_splitk_tmp, _} -> def_idx
           {:topk_radix_tmp, _} -> def_idx
           {:q2_shortlist_tmp, _} -> def_idx
+          {:gdn_chunk_tmp, _} -> def_idx
           {:moe_route_tmp, _} -> max(def_idx, Map.get(uses, key, def_idx))
           nid -> max(def_idx, Map.get(uses, nid, def_idx))
         end
@@ -356,6 +360,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
 
     # 1. Pre-evaluate dynamic sizes for all scratch keys + FlashDecode/ArgReduce/MoE/Indexer/SplitK/TopK plans
     q2_shortlist = compute_q2_shortlist_meta(plan.ops, dims_tuple)
+    gdn_chunk = compute_gdn_chunk_meta(plan.ops, dims_tuple)
 
     {gemm_splitk, gemm_mixed_splitk} =
       compute_gemm_splitk_meta(plan.ops, dims_tuple, gpu_core_count)
@@ -606,6 +611,10 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
               {_, _, _, _, tot} = Map.fetch!(q2_shortlist, oid)
               tot
 
+            {:gdn_chunk_tmp, oid} ->
+              {_, _, _, _, tot} = Map.fetch!(gdn_chunk, oid)
+              tot
+
             nid ->
               eval_dim(Map.fetch!(plan.node_bytes, nid), dims_tuple)
           end
@@ -639,6 +648,7 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
       gemm_mixed_splitk: gemm_mixed_splitk,
       topk_radix: topk_radix,
       q2_shortlist: q2_shortlist,
+      gdn_chunk: gdn_chunk,
       staged_w4_ok?: staged_w4_ok?,
       prefill_nax_ok?: prefill_nax_ok?,
       apple11?: apple11?,
@@ -768,6 +778,43 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
     else
       {1, 0}
     end
+  end
+
+  defp compute_gdn_chunk_meta(ops, dims_tuple) do
+    enabled? = System.get_env("DFM_M4_GDN_2PASS") != "0"
+
+    Enum.reduce(ops, %{}, fn
+      {:gated_delta_step, s}, acc ->
+        b = eval_dim(s.b, dims_tuple)
+        t = eval_dim(s.t, dims_tuple)
+        hk = eval_dim(s.hk, dims_tuple)
+        hv = eval_dim(s.hv, dims_tuple)
+        dk = eval_dim(s.dk, dims_tuple)
+        dv = eval_dim(s.dv, dims_tuple)
+
+        entry =
+          if enabled? and s.type in [{:bf, 16}, {:f, 16}] and s.mask_id == nil and
+               b > 0 and t >= 32 and hk > 0 and hv > 0 and rem(hv, hk) == 0 and
+               dk == 128 and dv > 0 and rem(dv, 16) == 0 do
+            nc = ceil_div(t, 16)
+            kq_bytes = b * hk * nc * 8192
+            tm_bytes = b * hv * nc * 2560
+            tot = kq_bytes + tm_bytes
+
+            if tot <= 134_217_728 do
+              {true, nc, kq_bytes, tm_bytes, tot}
+            else
+              {false, 0, 0, 0, 0}
+            end
+          else
+            {false, 0, 0, 0, 0}
+          end
+
+        Map.put(acc, s.y_id, entry)
+
+      _, acc ->
+        acc
+    end)
   end
 
   defp compute_q2_shortlist_meta(ops, dims_tuple) do

@@ -422,7 +422,13 @@ static const char *const kKernelNames[] = {
     "dfm_m4_gemm_f32a_nt_bf16_part",
     "dfm_m4_gemm_f32a_nn_bf16_part",
     "dfm_m4_gemm_f32a_nt_f16_part",
-    "dfm_m4_gemm_f32a_nn_f16_part"
+    "dfm_m4_gemm_f32a_nn_f16_part",
+
+    /* 340..343: Two-pass factorized chunked Gated DeltaNet prefill */
+    "dfm_m4_gdn_precompute_bf16",
+    "dfm_m4_gdn_precompute_f16",
+    "dfm_m4_gdn_scan_bf16",
+    "dfm_m4_gdn_scan_f16"
 };
 
 _Static_assert(

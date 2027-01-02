@@ -89,7 +89,9 @@ typedef enum {
     M4_FAM_QMM_TO_Q2_G64_MSE,
     M4_FAM_Q2_G64_PASS1_TOP2,
     M4_FAM_Q2_PASS2_RERANK,
-    M4_FAM_GEMM_SPLITK_PART
+    M4_FAM_GEMM_SPLITK_PART,
+    M4_FAM_GDN_PRECOMPUTE,
+    M4_FAM_GDN_SCAN
 } M4KernelFamily;
 
 typedef struct {
@@ -1217,6 +1219,22 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.write_mask = (uint16_t)(1u << 2);
             m.aux0 = 32u;
             m.aux1 = 32u;
+            return m;
+        case DFM_M4_K_GDN_PRECOMPUTE_BF16:
+        case DFM_M4_K_GDN_PRECOMPUTE_F16:
+            m.family = M4_FAM_GDN_PRECOMPUTE;
+            m.nargs = 8u;
+            m.params_len = sizeof(M4GatedDeltaParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)((1u << 6) | (1u << 7));
+            return m;
+        case DFM_M4_K_GDN_SCAN_BF16:
+        case DFM_M4_K_GDN_SCAN_F16:
+            m.family = M4_FAM_GDN_SCAN;
+            m.nargs = 5u;
+            m.params_len = sizeof(M4GatedDeltaParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)((1u << 3) | (1u << 4));
             return m;
         default:
             return m;

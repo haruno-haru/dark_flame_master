@@ -17,8 +17,8 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            27u
-#define DFM_M4_BASE_KERNEL_COUNT     311u
+#define DFM_M4_BRIDGE_ABI            28u
+#define DFM_M4_BASE_KERNEL_COUNT     315u
 #define DFM_M4_M41_KERNEL_BASE       290u
 #define DFM_M4_M41_KERNEL_END        319u
 #define DFM_M4_M41_KERNEL_COUNT      (DFM_M4_M41_KERNEL_END - DFM_M4_M41_KERNEL_BASE)
@@ -491,7 +491,13 @@ typedef enum {
     DFM_M4_K_GEMM_F32A_NT_F16_PART = 338,
     DFM_M4_K_GEMM_F32A_NN_F16_PART = 339,
 
-    DFM_M4_KERNEL_COUNT = 340
+    /* Two-pass factorized chunked Gated DeltaNet prefill (precompute + scan) */
+    DFM_M4_K_GDN_PRECOMPUTE_BF16 = 340,
+    DFM_M4_K_GDN_PRECOMPUTE_F16 = 341,
+    DFM_M4_K_GDN_SCAN_BF16 = 342,
+    DFM_M4_K_GDN_SCAN_F16 = 343,
+
+    DFM_M4_KERNEL_COUNT = 344
 } DfmM4KernelId;
 
 typedef struct {

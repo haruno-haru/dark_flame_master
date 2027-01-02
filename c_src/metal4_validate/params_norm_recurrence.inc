@@ -400,6 +400,143 @@ static int32_t dfm_m4_validate_params_norm_recurrence(M4ParamValCtx *vc) {
             out_write_bytes[9] = y_bytes;
             break;
         }
+        case M4_FAM_GDN_PRECOMPUTE: {
+            M4GatedDeltaParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            if (p.b == 0u || p.t < 16u || p.hk == 0u || p.hv == 0u ||
+                (p.hv % p.hk) != 0u || p.dk != 128u || p.dv == 0u || (p.dv % 16u) != 0u ||
+                (p.flags & ~0x1Fu) != 0u || p.v_tok_stride != 0u || p.v_off != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            int norm_qk = (p.flags & 1u) != 0u;
+            int decay_from_a = (p.flags & 2u) != 0u;
+            int beta_from_b = (p.flags & 4u) != 0u;
+            int beta_is_f32 = (p.flags & 8u) != 0u;
+            int alog_is_f32 = (p.flags & 16u) != 0u;
+            if (beta_from_b && beta_is_f32) return DFM_M4_E_BOUNDS;
+            if (!decay_from_a && alog_is_f32) return DFM_M4_E_BOUNDS;
+            if (norm_qk) {
+                if (!dfm_m4_f32_is_nonneg_finite(p.qk_rms_eps_bits) ||
+                    (p.q_scale_bits & 0x7F800000u) == 0x7F800000u ||
+                    (p.k_scale_bits & 0x7F800000u) == 0x7F800000u) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            } else {
+                if (p.qk_rms_eps_bits != 0u || p.q_scale_bits != 0u || p.k_scale_bits != 0u) {
+                    return DFM_M4_E_BOUNDS;
+                }
+            }
+            uint64_t num_chunks = dfm_m4_ceil_div_u64(p.t, 16u);
+            uint64_t bhk = 0u, bhv = 0u, gx_tot = 0u;
+            if (!dfm_m4_mul_u64(p.b, p.hk, &bhk) || bhk > UINT32_MAX ||
+                !dfm_m4_mul_u64(p.b, p.hv, &bhv) || bhv > UINT32_MAX ||
+                !dfm_m4_mul_u64(num_chunks, 128u, &gx_tot) || gx_tot > UINT32_MAX ||
+                tg_total != 128u ||
+                cmd->grid[0] != num_chunks || cmd->grid[1] != bhk || cmd->grid[2] != 1u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t hk_dk = 0u;
+            uint64_t q_stride = 0u, k_stride = 0u, g_stride = 0u, beta_stride = 0u;
+            if (!dfm_m4_mul_u64(p.hk, 128u, &hk_dk) ||
+                !dfm_m4_strided_width(p.q_tok_stride, p.q_off, hk_dk, &q_stride) ||
+                !dfm_m4_strided_width(p.k_tok_stride, p.k_off, hk_dk, &k_stride) ||
+                !dfm_m4_strided_width(p.g_tok_stride, p.g_off, p.hv, &g_stride) ||
+                !dfm_m4_strided_width(p.beta_tok_stride, p.beta_off, p.hv, &beta_stride)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t bt = 0u, q_bytes = 0u, k_bytes = 0u, g_bytes = 0u, beta_bytes = 0u;
+            uint64_t kq_bytes = 0u, tm_bytes = 0u;
+            uint64_t g_eb = decay_from_a ? eb : 4u;
+            uint64_t beta_eb = beta_is_f32 ? 4u : eb;
+            if (!dfm_m4_mul_u64(p.b, p.t, &bt) ||
+                !dfm_m4_mul3_u64(bt, q_stride, eb, &q_bytes) ||
+                !dfm_m4_mul3_u64(bt, k_stride, eb, &k_bytes) ||
+                !dfm_m4_mul3_u64(bt, g_stride, g_eb, &g_bytes) ||
+                !dfm_m4_mul3_u64(bt, beta_stride, beta_eb, &beta_bytes) ||
+                !dfm_m4_mul3_u64(bhk, num_chunks, 8192u, &kq_bytes) ||
+                !dfm_m4_mul3_u64(bhv, num_chunks, 2560u, &tm_bytes) ||
+                !dfm_m4_need_buf(&rargs[0], q_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[1], k_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[2], g_bytes, g_eb) ||
+                !dfm_m4_need_buf(&rargs[3], beta_bytes, beta_eb) ||
+                !dfm_m4_need_buf(&rargs[6], kq_bytes, 8u) ||
+                !dfm_m4_need_buf(&rargs[7], tm_bytes, 4u)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3));
+            out_read_bytes[0] = q_bytes;
+            out_read_bytes[1] = k_bytes;
+            out_read_bytes[2] = g_bytes;
+            out_read_bytes[3] = beta_bytes;
+            if (decay_from_a) {
+                uint64_t alog_eb = alog_is_f32 ? 4u : eb;
+                uint64_t alog_bytes = 0u, dt_bytes = 0u;
+                if (!dfm_m4_mul_u64(p.hv, alog_eb, &alog_bytes) ||
+                    !dfm_m4_mul_u64(p.hv, eb, &dt_bytes) ||
+                    !dfm_m4_need_buf(&rargs[4], alog_bytes, alog_eb) ||
+                    !dfm_m4_need_buf(&rargs[5], dt_bytes, eb)) {
+                    return DFM_M4_E_BOUNDS;
+                }
+                rmask |= (uint16_t)((1u << 4) | (1u << 5));
+                out_read_bytes[4] = alog_bytes;
+                out_read_bytes[5] = dt_bytes;
+            }
+            full_wmask |= (uint16_t)((1u << 6) | (1u << 7));
+            out_write_bytes[6] = kq_bytes;
+            out_write_bytes[7] = tm_bytes;
+            break;
+        }
+        case M4_FAM_GDN_SCAN: {
+            M4GatedDeltaParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            if (p.b == 0u || p.t < 16u || p.hk == 0u || p.hv == 0u ||
+                (p.hv % p.hk) != 0u || p.dk != 128u || p.dv == 0u || (p.dv % 16u) != 0u ||
+                p.flags != 0u || p.qk_rms_eps_bits != 0u ||
+                p.q_scale_bits != 0u || p.k_scale_bits != 0u ||
+                p.q_tok_stride != 0u || p.q_off != 0u ||
+                p.k_tok_stride != 0u || p.k_off != 0u ||
+                p.g_tok_stride != 0u || p.g_off != 0u ||
+                p.beta_tok_stride != 0u || p.beta_off != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t num_chunks = dfm_m4_ceil_div_u64(p.t, 16u);
+            uint64_t bhk = 0u, bhv = 0u, gx_need = (uint64_t)(p.dv / 16u), gx_tot = 0u;
+            if (!dfm_m4_mul_u64(p.b, p.hk, &bhk) || bhk > UINT32_MAX ||
+                !dfm_m4_mul_u64(p.b, p.hv, &bhv) || bhv > UINT32_MAX ||
+                !dfm_m4_mul_u64(gx_need, 64u, &gx_tot) || gx_tot > UINT32_MAX ||
+                tg_total != 64u ||
+                cmd->grid[0] != gx_need || cmd->grid[1] != bhv || cmd->grid[2] != 1u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t hv_dv = 0u, v_stride = 0u;
+            if (!dfm_m4_mul_u64(p.hv, p.dv, &hv_dv) ||
+                !dfm_m4_strided_width(p.v_tok_stride, p.v_off, hv_dv, &v_stride)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t bt = 0u, kq_bytes = 0u, tm_bytes = 0u, v_bytes = 0u, st_bytes = 0u, y_bytes = 0u;
+            if (!dfm_m4_mul_u64(p.b, p.t, &bt) ||
+                !dfm_m4_mul3_u64(bhk, num_chunks, 8192u, &kq_bytes) ||
+                !dfm_m4_mul3_u64(bhv, num_chunks, 2560u, &tm_bytes) ||
+                !dfm_m4_mul3_u64(bt, v_stride, eb, &v_bytes) ||
+                !dfm_m4_mul4_u64(bhv, p.dv, 128u, 4u, &st_bytes) ||
+                !dfm_m4_mul3_u64(bt, hv_dv, eb, &y_bytes) ||
+                !dfm_m4_need_buf(&rargs[0], kq_bytes, 8u) ||
+                !dfm_m4_need_buf(&rargs[1], tm_bytes, 4u) ||
+                !dfm_m4_need_buf(&rargs[2], v_bytes, eb) ||
+                !dfm_m4_need_buf(&rargs[3], st_bytes, 4u) ||
+                !dfm_m4_need_buf(&rargs[4], y_bytes, eb)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)((1u << 0) | (1u << 1) | (1u << 2) | (1u << 3));
+            out_read_bytes[0] = kq_bytes;
+            out_read_bytes[1] = tm_bytes;
+            out_read_bytes[2] = v_bytes;
+            out_read_bytes[3] = st_bytes;
+            full_wmask |= (uint16_t)((1u << 3) | (1u << 4));
+            out_write_bytes[3] = st_bytes;
+            out_write_bytes[4] = y_bytes;
+            break;
+        }
         case M4_FAM_GATED_GROUP_MEAN: {
             M4GatedGroupMeanParams p;
             memcpy(&p, cmd->params, sizeof(p));

@@ -471,20 +471,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
       end
 
       has_mask? = s.mask_id != nil
-      # Single-token decode (T == 1) uses the 1-SG/row step kernel; multi-token
-      # sequences (T >= 2, Dk == 128, Dv % 8 == 0, unmasked) use the packed kernel
-      # (coalesced float4 8-row/SG for T < 16, chunked NAX block-solved for T >= 16).
-      packed? = t >= 2 and dk == 128 and rem(dv, 8) == 0 and not has_mask?
-
-      kid =
-        case {packed?, s.type} do
-          {true, {:bf, 16}} -> k_gated_delta_packed_bf16()
-          {true, {:f, 16}} -> k_gated_delta_packed_f16()
-          {true, {:f, 32}} -> k_gated_delta_packed_f32()
-          {false, {:bf, 16}} -> k_gated_delta_step_bf16()
-          {false, {:f, 16}} -> k_gated_delta_step_f16()
-          {false, {:f, 32}} -> k_gated_delta_step_f32()
-        end
+      gdn_2pass = Map.get(ctx.gdn_chunk, s.y_id, {false, 0, 0, 0, 0})
 
       {qk_rms_eps_u32, q_scale_u32, k_scale_u32} =
         if s.normalize_qk? do
@@ -501,67 +488,171 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.NormRecurrence do
           {0, 0, 0}
         end
 
-      flags =
+      base_flags =
         bit(s.normalize_qk?, 0) |||
           bit(s.decay_from_a?, 1) |||
           bit(s.beta_from_b?, 2) |||
           bit(s.beta_is_f32?, 3) |||
-          bit(s.alog_is_f32?, 4) |||
-          bit(has_mask?, 5) |||
-          bit(packed?, 6)
-
-      args = [
-        resolve_buf(s.q_id, arg_read(), ctx),
-        resolve_buf(s.k_id, arg_read(), ctx),
-        resolve_buf(s.v_id, arg_read(), ctx),
-        resolve_buf(s.g_or_a_id, arg_read(), ctx),
-        resolve_buf(s.beta_or_b_id, arg_read(), ctx),
-        if(s.a_log_id, do: resolve_buf(s.a_log_id, arg_read(), ctx), else: null_arg()),
-        if(s.dt_bias_id, do: resolve_buf(s.dt_bias_id, arg_read(), ctx), else: null_arg()),
-        if(has_mask?, do: resolve_buf(s.mask_id, arg_read(), ctx), else: null_arg()),
-        resolve_state_rw_arg(s.state_out_id, ctx),
-        resolve_buf(s.y_id, arg_write(), ctx)
-      ]
-
-      params =
-        <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32, u32!(hk)::unsigned-little-32,
-          u32!(hv)::unsigned-little-32, u32!(dk)::unsigned-little-32,
-          u32!(dv)::unsigned-little-32, u32!(flags)::unsigned-little-32,
-          qk_rms_eps_u32::unsigned-little-32, q_scale_u32::unsigned-little-32,
-          k_scale_u32::unsigned-little-32, u32!(Map.get(s, :q_tok_stride, 0))::unsigned-little-32,
-          u32!(Map.get(s, :q_off, 0))::unsigned-little-32,
-          u32!(Map.get(s, :k_tok_stride, 0))::unsigned-little-32,
-          u32!(Map.get(s, :k_off, 0))::unsigned-little-32,
-          u32!(Map.get(s, :v_tok_stride, 0))::unsigned-little-32,
-          u32!(Map.get(s, :v_off, 0))::unsigned-little-32,
-          u32!(Map.get(s, :g_tok_stride, 0))::unsigned-little-32,
-          u32!(Map.get(s, :g_off, 0))::unsigned-little-32,
-          u32!(Map.get(s, :beta_tok_stride, 0))::unsigned-little-32,
-          u32!(Map.get(s, :beta_off, 0))::unsigned-little-32>>
+          bit(s.alog_is_f32?, 4)
 
       bhv = u32!(b * hv)
 
-      {gx, tg_x} =
-        if packed? do
-          {ceil_div(dv, 32), 128}
-        else
-          {ceil_div(dv, 4), 128}
-        end
+      case gdn_2pass do
+        {true, num_chunks, kq_bytes, tm_bytes, _tot} ->
+          {base_off, _cap} = Map.fetch!(ctx.scratch, {:gdn_chunk_tmp, s.y_id})
+          kq_w = make_arg(space_scratch(), arg_write(), 0, base_off, kq_bytes)
+          tm_w = make_arg(space_scratch(), arg_write(), 0, base_off + kq_bytes, tm_bytes)
+          kq_r = make_arg(space_scratch(), arg_read(), 0, base_off, kq_bytes)
+          tm_r = make_arg(space_scratch(), arg_read(), 0, base_off + kq_bytes, tm_bytes)
 
-      gd_cmd =
-        pack_cmd(
-          kid,
-          no_inplace(),
-          no_alias(),
-          no_alias(),
-          0,
-          {gx, bhv, 1},
-          {tg_x, 1, 1},
-          args,
-          params
-        )
+          {p1_kid, p2_kid} =
+            case s.type do
+              {:bf, 16} -> {k_gdn_precompute_bf16(), k_gdn_scan_bf16()}
+              {:f, 16} -> {k_gdn_precompute_f16(), k_gdn_scan_f16()}
+            end
 
-      copy_cmds ++ [gd_cmd]
+          p1_args = [
+            resolve_buf(s.q_id, arg_read(), ctx),
+            resolve_buf(s.k_id, arg_read(), ctx),
+            resolve_buf(s.g_or_a_id, arg_read(), ctx),
+            resolve_buf(s.beta_or_b_id, arg_read(), ctx),
+            if(s.a_log_id, do: resolve_buf(s.a_log_id, arg_read(), ctx), else: null_arg()),
+            if(s.dt_bias_id, do: resolve_buf(s.dt_bias_id, arg_read(), ctx), else: null_arg()),
+            kq_w,
+            tm_w
+          ]
+
+          p1_params =
+            <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32,
+              u32!(hk)::unsigned-little-32, u32!(hv)::unsigned-little-32,
+              u32!(dk)::unsigned-little-32, u32!(dv)::unsigned-little-32,
+              u32!(base_flags)::unsigned-little-32, qk_rms_eps_u32::unsigned-little-32,
+              q_scale_u32::unsigned-little-32, k_scale_u32::unsigned-little-32,
+              u32!(Map.get(s, :q_tok_stride, 0))::unsigned-little-32,
+              u32!(Map.get(s, :q_off, 0))::unsigned-little-32,
+              u32!(Map.get(s, :k_tok_stride, 0))::unsigned-little-32,
+              u32!(Map.get(s, :k_off, 0))::unsigned-little-32, 0::unsigned-little-32,
+              0::unsigned-little-32, u32!(Map.get(s, :g_tok_stride, 0))::unsigned-little-32,
+              u32!(Map.get(s, :g_off, 0))::unsigned-little-32,
+              u32!(Map.get(s, :beta_tok_stride, 0))::unsigned-little-32,
+              u32!(Map.get(s, :beta_off, 0))::unsigned-little-32>>
+
+          p2_args = [
+            kq_r,
+            tm_r,
+            resolve_buf(s.v_id, arg_read(), ctx),
+            resolve_state_rw_arg(s.state_out_id, ctx),
+            resolve_buf(s.y_id, arg_write(), ctx)
+          ]
+
+          p2_params =
+            <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32,
+              u32!(hk)::unsigned-little-32, u32!(hv)::unsigned-little-32,
+              u32!(dk)::unsigned-little-32, u32!(dv)::unsigned-little-32, 0::unsigned-little-32,
+              0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+              0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+              0::unsigned-little-32, u32!(Map.get(s, :v_tok_stride, 0))::unsigned-little-32,
+              u32!(Map.get(s, :v_off, 0))::unsigned-little-32, 0::unsigned-little-32,
+              0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
+
+          p1_cmd =
+            pack_cmd(
+              p1_kid,
+              no_inplace(),
+              no_alias(),
+              no_alias(),
+              0,
+              {u32!(num_chunks), u32!(b * hk), 1},
+              {128, 1, 1},
+              p1_args,
+              p1_params
+            )
+
+          p2_cmd =
+            pack_cmd(
+              p2_kid,
+              no_inplace(),
+              no_alias(),
+              no_alias(),
+              0,
+              {u32!(div(dv, 16)), bhv, 1},
+              {64, 1, 1},
+              p2_args,
+              p2_params
+            )
+
+          copy_cmds ++ [p1_cmd, p2_cmd]
+
+        _ ->
+          # Single-token decode (T == 1) uses the 1-SG/row step kernel; multi-token
+          # sequences (T >= 2, Dk == 128, Dv % 8 == 0, unmasked) use the packed kernel
+          # (coalesced float4 8-row/SG for T < 16, chunked NAX block-solved for T >= 16).
+          packed? = t >= 2 and dk == 128 and rem(dv, 8) == 0 and not has_mask?
+
+          kid =
+            case {packed?, s.type} do
+              {true, {:bf, 16}} -> k_gated_delta_packed_bf16()
+              {true, {:f, 16}} -> k_gated_delta_packed_f16()
+              {true, {:f, 32}} -> k_gated_delta_packed_f32()
+              {false, {:bf, 16}} -> k_gated_delta_step_bf16()
+              {false, {:f, 16}} -> k_gated_delta_step_f16()
+              {false, {:f, 32}} -> k_gated_delta_step_f32()
+            end
+
+          flags = base_flags ||| bit(has_mask?, 5) ||| bit(packed?, 6)
+
+          args = [
+            resolve_buf(s.q_id, arg_read(), ctx),
+            resolve_buf(s.k_id, arg_read(), ctx),
+            resolve_buf(s.v_id, arg_read(), ctx),
+            resolve_buf(s.g_or_a_id, arg_read(), ctx),
+            resolve_buf(s.beta_or_b_id, arg_read(), ctx),
+            if(s.a_log_id, do: resolve_buf(s.a_log_id, arg_read(), ctx), else: null_arg()),
+            if(s.dt_bias_id, do: resolve_buf(s.dt_bias_id, arg_read(), ctx), else: null_arg()),
+            if(has_mask?, do: resolve_buf(s.mask_id, arg_read(), ctx), else: null_arg()),
+            resolve_state_rw_arg(s.state_out_id, ctx),
+            resolve_buf(s.y_id, arg_write(), ctx)
+          ]
+
+          params =
+            <<u32!(b)::unsigned-little-32, u32!(t)::unsigned-little-32,
+              u32!(hk)::unsigned-little-32, u32!(hv)::unsigned-little-32,
+              u32!(dk)::unsigned-little-32, u32!(dv)::unsigned-little-32,
+              u32!(flags)::unsigned-little-32, qk_rms_eps_u32::unsigned-little-32,
+              q_scale_u32::unsigned-little-32, k_scale_u32::unsigned-little-32,
+              u32!(Map.get(s, :q_tok_stride, 0))::unsigned-little-32,
+              u32!(Map.get(s, :q_off, 0))::unsigned-little-32,
+              u32!(Map.get(s, :k_tok_stride, 0))::unsigned-little-32,
+              u32!(Map.get(s, :k_off, 0))::unsigned-little-32,
+              u32!(Map.get(s, :v_tok_stride, 0))::unsigned-little-32,
+              u32!(Map.get(s, :v_off, 0))::unsigned-little-32,
+              u32!(Map.get(s, :g_tok_stride, 0))::unsigned-little-32,
+              u32!(Map.get(s, :g_off, 0))::unsigned-little-32,
+              u32!(Map.get(s, :beta_tok_stride, 0))::unsigned-little-32,
+              u32!(Map.get(s, :beta_off, 0))::unsigned-little-32>>
+
+          {gx, tg_x} =
+            if packed? do
+              {ceil_div(dv, 32), 128}
+            else
+              {ceil_div(dv, 4), 128}
+            end
+
+          gd_cmd =
+            pack_cmd(
+              kid,
+              no_inplace(),
+              no_alias(),
+              no_alias(),
+              0,
+              {gx, bhv, 1},
+              {tg_x, 1, 1},
+              args,
+              params
+            )
+
+          copy_cmds ++ [gd_cmd]
+      end
     end
   end
 

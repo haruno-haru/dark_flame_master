@@ -757,6 +757,14 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro k_gemm_f32a_nt_f16_part, do: @k_gemm_f32a_nt_f16_part
   @k_gemm_f32a_nn_f16_part 339
   defmacro k_gemm_f32a_nn_f16_part, do: @k_gemm_f32a_nn_f16_part
+  @k_gdn_precompute_bf16 340
+  defmacro k_gdn_precompute_bf16, do: @k_gdn_precompute_bf16
+  @k_gdn_precompute_f16 341
+  defmacro k_gdn_precompute_f16, do: @k_gdn_precompute_f16
+  @k_gdn_scan_bf16 342
+  defmacro k_gdn_scan_bf16, do: @k_gdn_scan_bf16
+  @k_gdn_scan_f16 343
+  defmacro k_gdn_scan_f16, do: @k_gdn_scan_f16
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>
