@@ -23,6 +23,7 @@ defmodule DarkFlameMaster.GPU do
   alias DarkFlameMaster.GPU.OutOfMemoryError
 
   @default_fallback_cache_bytes 256 * 1024 * 1024
+  @max_default_cache_bytes 512 * 1024 * 1024
 
   defp runtime_source(_opts) do
     """
@@ -1481,11 +1482,7 @@ defmodule DarkFlameMaster.GPU do
           v
 
         _ ->
-          if mem_limit > 0 do
-            div(mem_limit, 4)
-          else
-            @default_fallback_cache_bytes
-          end
+          default_cache_limit_bytes(mem_limit)
       end
 
     NIF.gpu_set_limits(ctx_ref, mem_limit, cache_limit)
@@ -1494,6 +1491,14 @@ defmodule DarkFlameMaster.GPU do
       NIF.gpu_set_pinned_staging(ctx_ref, thresh, chunk)
     end
   end
+
+  @doc false
+  @spec default_cache_limit_bytes(non_neg_integer()) :: non_neg_integer()
+  def default_cache_limit_bytes(mem_limit) when is_integer(mem_limit) and mem_limit > 0 do
+    min(div(mem_limit, 8), @max_default_cache_bytes)
+  end
+
+  def default_cache_limit_bytes(_), do: @default_fallback_cache_bytes
 
   defp parse_optional_non_neg_int(opts, key, env_var) do
     opts

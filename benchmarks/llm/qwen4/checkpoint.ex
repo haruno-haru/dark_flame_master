@@ -6,14 +6,28 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
   """
 
   alias Benchmarks.LLM.Safetensors
-  alias DarkFlameMaster.{Backend, GPU, Metal4Plan, Quantization, QuantizedWeight, TieredTable}
+
+  alias DarkFlameMaster.{
+    Backend,
+    GPU,
+    MemoryPolicy,
+    Metal4Plan,
+    Quantization,
+    QuantizedWeight,
+    TieredTable
+  }
+
+  alias DarkFlameMaster.MemoryPolicy.{ExecutionPlan, FitPlanner, HostCaps}
   alias DarkFlameMaster.Quantization.Q2Shortlist
   alias DarkFlameMaster.Benchmarks.LLM.Qwen4.Layout
 
-  @default_gpu_memory_limit 36_000_000_000
-
   @doc false
-  def default_gpu_memory_limit, do: @default_gpu_memory_limit
+  def default_gpu_memory_limit(opts \\ []) do
+    case MemoryPolicy.resolve(Keyword.take(opts, [:device_id])) do
+      {:ok, policy} -> MemoryPolicy.effective_gpu_limit_bytes(policy)
+      {:error, _} -> 0
+    end
+  end
 
   @doc """
   Streams the entire Qwen4 checkpoint directly from safetensors shards into
@@ -22,14 +36,29 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
   def load_model!(model_dir, opts \\ []) do
     t0 = System.monotonic_time(:microsecond)
     device_id = Keyword.get(opts, :device_id, 0)
-    gpu_memory_limit = Keyword.get(opts, :gpu_memory_limit, @default_gpu_memory_limit)
-    gpu_cache_limit = Keyword.get(opts, :gpu_cache_limit, 0)
     io_concurrency = Keyword.get(opts, :io_concurrency, 4)
     ple_mod = Keyword.fetch!(opts, :ple_mod)
     expert_offload_mod = Keyword.get(opts, :expert_offload_mod)
-    prefault? = Keyword.get(opts, :prefault, true)
-    shortlist_opt = Keyword.get(opts, :lm_head_shortlist, false)
+    memory_planner_mod = Keyword.get(opts, :memory_planner_mod)
     shortlist_force? = Keyword.get(opts, :shortlist_force, false) == true
+
+    cfg = Layout.read_config!(model_dir)
+    store = model_dir |> Safetensors.open!() |> normalize_store()
+    ple_store = read_ple_store_manifest!(store.model_dir, cfg)
+
+    {exec_plan, mem_policy, resolved_opts} =
+      resolve_load_policy!(
+        opts,
+        cfg,
+        store,
+        ple_store,
+        device_id,
+        memory_planner_mod,
+        shortlist_force?
+      )
+
+    prefault? = Keyword.get(resolved_opts, :prefault, true)
+    shortlist_opt = Keyword.get(resolved_opts, :lm_head_shortlist, false)
 
     unless is_boolean(prefault?) do
       raise ArgumentError, "prefault must be a boolean, got #{inspect(prefault?)}"
@@ -37,15 +66,41 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
 
     shortlist_spec = resolve_lm_head_shortlist_opt!(shortlist_opt)
 
-    cfg = Layout.read_config!(model_dir)
-    store = model_dir |> Safetensors.open!() |> normalize_store()
-    ple_store = read_ple_store_manifest!(store.model_dir, cfg)
-
     expert_offload_cfg =
       if expert_offload_mod != nil do
-        expert_offload_mod.resolve_offload_opts!(opts, cfg.num_hidden_layers)
+        expert_offload_mod.resolve_offload_opts!(resolved_opts, cfg.num_hidden_layers)
       else
         %{enabled?: false, layers: [], layer_cache_mib: %{}, cache_mib: 0}
+      end
+
+    gpu_memory_limit =
+      cond do
+        match?(%ExecutionPlan{}, exec_plan) ->
+          exec_plan.gpu_memory_limit_bytes
+
+        Keyword.has_key?(resolved_opts, :gpu_memory_limit) ->
+          Keyword.fetch!(resolved_opts, :gpu_memory_limit)
+
+        match?(%MemoryPolicy{}, mem_policy) ->
+          MemoryPolicy.effective_gpu_limit_bytes(mem_policy)
+
+        true ->
+          default_gpu_memory_limit(device_id: device_id)
+      end
+
+    gpu_cache_limit =
+      cond do
+        match?(%ExecutionPlan{}, exec_plan) ->
+          exec_plan.gpu_cache_limit_bytes
+
+        Keyword.has_key?(resolved_opts, :gpu_cache_limit) ->
+          Keyword.fetch!(resolved_opts, :gpu_cache_limit)
+
+        match?(%MemoryPolicy{}, mem_policy) ->
+          mem_policy.gpu_cache_limit_bytes
+
+        true ->
+          0
       end
 
     gpu_limit_opts = [
@@ -65,7 +120,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
       end
 
     {ple_offload?, ple_cache_mib} =
-      ple_mod.resolve_effective_ple_offload!(opts, cfg, store, ple_store, device_total)
+      ple_mod.resolve_effective_ple_offload!(resolved_opts, cfg, store, ple_store, device_total)
 
     validate_converted_checkpoint!(store, cfg, ple_store)
 
@@ -208,7 +263,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
           :erlang.raise(kind, reason, __STACKTRACE__)
       end
 
-    {lm_head_shortlist, shortlist_mode, shortlist_top_k, shortlist_ms, prefault_ms, prefault_stats} =
+    {lm_head_shortlist, shortlist_mode, shortlist_top_k, shortlist_ms, prefault_ms,
+     prefault_stats} =
       try do
         {shortlist, mode, top_k, sl_ms} =
           maybe_build_lm_head_shortlist!(
@@ -292,8 +348,106 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint do
       weight_bytes: store.total_bytes,
       ple_bytes: ple_bytes,
       decode_weight_bytes: decode_weight_bytes,
+      execution_plan: exec_plan,
+      memory_policy: mem_policy,
       load_ms: (t1 - t0) / 1000.0
     }
+  end
+
+  defp resolve_load_policy!(
+         opts,
+         cfg,
+         store,
+         ple_store,
+         device_id,
+         memory_planner_mod,
+         shortlist_force?
+       ) do
+    exec_plan = Keyword.get(opts, :execution_plan)
+    mem_policy = Keyword.get(opts, :memory_policy)
+
+    has_budget_opts? =
+      Enum.any?(
+        [:memory_budget, :vram_budget, :host_ram_budget, :memory_profile],
+        &(Keyword.get(opts, &1) != nil)
+      )
+
+    cond do
+      match?(%ExecutionPlan{}, exec_plan) ->
+        plan_opts =
+          if memory_planner_mod != nil do
+            memory_planner_mod.plan_to_load_opts(exec_plan)
+          else
+            []
+          end
+
+        merged =
+          plan_opts
+          |> Keyword.merge(opts)
+          |> Keyword.put(:execution_plan, exec_plan)
+          |> Keyword.put(:memory_policy, exec_plan.policy)
+
+        {exec_plan, exec_plan.policy, merged}
+
+      match?(%MemoryPolicy{}, mem_policy) or has_budget_opts? ->
+        host_caps = HostCaps.detect!(device_id: device_id)
+
+        policy =
+          if match?(%MemoryPolicy{}, mem_policy) and not has_budget_opts? do
+            mem_policy
+          else
+            policy_opts =
+              [device_id: device_id]
+              |> maybe_put_policy_opt(:policy, mem_policy)
+              |> maybe_put_policy_opt(:memory_budget, Keyword.get(opts, :memory_budget))
+              |> maybe_put_policy_opt(:vram_budget, Keyword.get(opts, :vram_budget))
+              |> maybe_put_policy_opt(:host_ram_budget, Keyword.get(opts, :host_ram_budget))
+              |> maybe_put_policy_opt(:profile, Keyword.get(opts, :memory_profile))
+              |> maybe_put_policy_opt(:ple_offload, ple_override_from_load_opts(opts))
+              |> maybe_put_policy_opt(:ple_cache_mib, Keyword.get(opts, :ple_cache_mib))
+              |> maybe_put_policy_opt(:expert_offload, Keyword.get(opts, :expert_offload))
+              |> maybe_put_policy_opt(:expert_cache_mib, Keyword.get(opts, :expert_cache_mib))
+              |> maybe_put_policy_opt(:expert_io_threads, Keyword.get(opts, :expert_io_threads))
+              |> maybe_put_policy_opt(:lm_head_shortlist, Keyword.get(opts, :lm_head_shortlist))
+              |> maybe_put_policy_opt(:prefault_weights, Keyword.get(opts, :prefault))
+
+            MemoryPolicy.resolve!(policy_opts, host_caps)
+          end
+
+        if memory_planner_mod != nil do
+          fp =
+            memory_planner_mod.footprint_from_metadata(
+              cfg,
+              store,
+              ple_store,
+              shortlist_force: shortlist_force?,
+              metal4_available: host_caps.api == :metal and Metal4Plan.bridge_enabled?()
+            )
+
+          plan = FitPlanner.plan!(fp, policy, host_caps: host_caps)
+          plan_opts = memory_planner_mod.plan_to_load_opts(plan)
+          merged = Keyword.merge(opts, plan_opts)
+          {plan, policy, merged}
+        else
+          {nil, policy, Keyword.put(opts, :memory_policy, policy)}
+        end
+
+      true ->
+        {nil, nil, opts}
+    end
+  end
+
+  defp maybe_put_policy_opt(acc, _key, nil), do: acc
+  defp maybe_put_policy_opt(acc, key, val), do: Keyword.put(acc, key, val)
+
+  defp ple_override_from_load_opts(opts) do
+    case Keyword.get(opts, :ple_mode) do
+      :offload -> true
+      :gpu -> false
+      :auto -> :auto
+      nil -> Keyword.get(opts, :ple_offload)
+      _ -> nil
+    end
   end
 
   defp resolve_lm_head_shortlist_opt!(false), do: :off

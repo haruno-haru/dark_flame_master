@@ -8,8 +8,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.PLE do
   import Bitwise
 
   alias Benchmarks.LLM.Safetensors
-  alias DarkFlameMaster.{Backend, Quantization, TieredTable}
+  alias DarkFlameMaster.{Backend, MemoryPolicy, Quantization, TieredTable}
   alias DarkFlameMaster.GPU.BufferChecks
+  alias DarkFlameMaster.MemoryPolicy.ExecutionPlan
   alias DarkFlameMaster.Benchmarks.LLM.Qwen4.{Checkpoint, Layout}
 
   @trace_collector_key :dfm_qwen4_ple_trace_spans
@@ -40,35 +41,53 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.PLE do
     ple_mode = Keyword.get(opts, :ple_mode)
     ple_offload_opt = Keyword.get(opts, :ple_offload)
     ple_cache_opt = Keyword.get(opts, :ple_cache_mib)
+    exec_plan = Keyword.get(opts, :execution_plan)
+    mem_policy = Keyword.get(opts, :memory_policy)
     has_ple? = map_size(cfg.ple_layers) > 0
 
     {offload?, cache_mib} =
-      case ple_mode do
-        :offload ->
-          resolve_ple_offload_opts!(true, ple_cache_opt)
+      cond do
+        match?(%ExecutionPlan{}, exec_plan) and ple_mode == nil and ple_offload_opt == nil and
+            ple_cache_opt == nil ->
+          {exec_plan.ple_offload? and has_ple?,
+           if(exec_plan.ple_offload? and has_ple?, do: exec_plan.ple_cache_mib, else: 0)}
 
-        :gpu ->
-          resolve_ple_offload_opts!(false, ple_cache_opt)
+        ple_mode != nil ->
+          case ple_mode do
+            :offload ->
+              resolve_ple_offload_opts!(true, ple_cache_opt)
 
-        :auto ->
-          auto_select_ple_offload!(
+            :gpu ->
+              resolve_ple_offload_opts!(false, ple_cache_opt)
+
+            :auto ->
+              auto_select_ple_offload!(
+                has_ple?,
+                ple_store,
+                store.total_bytes,
+                working_budget_bytes(mem_policy, device_total),
+                ple_cache_opt
+              )
+
+            other ->
+              raise ArgumentError,
+                    "invalid :ple_mode #{inspect(other)} (expected :auto, :offload, or :gpu)"
+          end
+
+        ple_offload_opt != nil or ple_cache_opt != nil ->
+          resolve_ple_offload_opts!(ple_offload_opt, ple_cache_opt)
+
+        match?(%MemoryPolicy{}, mem_policy) ->
+          policy_select_ple_offload!(
             has_ple?,
             ple_store,
             store.total_bytes,
-            device_total,
-            ple_cache_opt
+            mem_policy,
+            device_total
           )
 
-        nil ->
-          if ple_offload_opt == nil and ple_cache_opt == nil do
-            auto_select_ple_offload!(has_ple?, ple_store, store.total_bytes, device_total, nil)
-          else
-            resolve_ple_offload_opts!(ple_offload_opt, ple_cache_opt)
-          end
-
-        other ->
-          raise ArgumentError,
-                "invalid :ple_mode #{inspect(other)} (expected :auto, :offload, or :gpu)"
+        true ->
+          auto_select_ple_offload!(has_ple?, ple_store, store.total_bytes, device_total, nil)
       end
 
     if has_ple? and ple_store != :legacy_tables and not offload? do
@@ -79,13 +98,60 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.PLE do
     {offload?, cache_mib}
   end
 
-  defp auto_select_ple_offload!(false, _ple_store, _total_bytes, _device_total, _cache_opt),
+  defp policy_select_ple_offload!(false, _ple_store, _total_bytes, _policy, _device_total),
     do: {false, 0}
 
-  defp auto_select_ple_offload!(true, ple_store, total_bytes, device_total, cache_opt) do
+  defp policy_select_ple_offload!(
+         true,
+         ple_store,
+         total_bytes,
+         %MemoryPolicy{} = policy,
+         device_total
+       ) do
+    cache_opt =
+      case policy.overrides.ple_cache_mib do
+        :auto -> nil
+        m -> m
+      end
+
+    case policy.overrides.ple_offload do
+      true ->
+        resolve_ple_offload_opts!(true, cache_opt)
+
+      false ->
+        resolve_ple_offload_opts!(false, cache_opt)
+
+      :auto ->
+        budget = working_budget_bytes(policy, device_total)
+
+        exceeds_budget? =
+          budget > 0 and total_bytes > budget
+
+        if ple_store != :legacy_tables or exceeds_budget? do
+          resolve_ple_offload_opts!(true, cache_opt)
+        else
+          {false, 0}
+        end
+    end
+  end
+
+  defp working_budget_bytes(%MemoryPolicy{} = policy, _device_total) do
+    case MemoryPolicy.effective_gpu_limit_bytes(policy) do
+      0 -> 0
+      n when is_integer(n) and n > 0 -> n
+    end
+  end
+
+  defp working_budget_bytes(_nil, device_total) do
+    if is_integer(device_total) and device_total > 0, do: trunc(device_total * 0.80), else: 0
+  end
+
+  defp auto_select_ple_offload!(false, _ple_store, _total_bytes, _budget_bytes, _cache_opt),
+    do: {false, 0}
+
+  defp auto_select_ple_offload!(true, ple_store, total_bytes, budget_bytes, cache_opt) do
     exceeds_working_set? =
-      is_integer(device_total) and device_total > 0 and
-        total_bytes > trunc(device_total * 0.80)
+      is_integer(budget_bytes) and budget_bytes > 0 and total_bytes > budget_bytes
 
     if ple_store != :legacy_tables or exceeds_working_set? do
       resolve_ple_offload_opts!(true, cache_opt)
@@ -584,7 +650,12 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.PLE do
     hist_pair = resolve_hist_pair(ple_hist_cpu, idx, ph, ph_key)
 
     rows_bin =
-      ngram_rows_tree_cpu(tokens_list, parents_list, hist_pair, Layout.ple_opts_for(cfg, ple_entry))
+      ngram_rows_tree_cpu(
+        tokens_list,
+        parents_list,
+        hist_pair,
+        Layout.ple_opts_for(cfg, ple_entry)
+      )
 
     emb_bin = gather_rows_tiered!(ple_entry, rows_bin, cfg)
 
@@ -623,7 +694,13 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.PLE do
           {h_p, Map.put(ple_acc, idx, {pc_n, ph}), ple_hist_next, true}
         else
           {h_p, pc_n, ph_n} =
-            ple_fn.(Nx.donatable(h), ids_gpu, Nx.donatable(pc), Nx.donatable(ph), ple_entry.weights)
+            ple_fn.(
+              Nx.donatable(h),
+              ids_gpu,
+              Nx.donatable(pc),
+              Nx.donatable(ph),
+              ple_entry.weights
+            )
 
           {h_p, Map.put(ple_acc, idx, {pc_n, ph_n}), ple_hist_acc, true}
         end
@@ -657,7 +734,15 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.PLE do
         {h_p, pci_n} =
           if offloaded?(ple_entry) do
             emb =
-              gather_emb_tree_cpu(cfg, ple_entry, tokens_host, parents_host, ph, ple_hist_cpu, idx)
+              gather_emb_tree_cpu(
+                cfg,
+                ple_entry,
+                tokens_host,
+                parents_host,
+                ph,
+                ple_hist_cpu,
+                idx
+              )
 
             ple_fn.(
               Nx.donatable(h),

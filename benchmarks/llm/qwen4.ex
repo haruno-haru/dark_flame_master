@@ -3,6 +3,7 @@ for {mod, rel} <- [
       {DarkFlameMaster.Benchmarks.LLM.Qwen4.Checkpoint, "qwen4/checkpoint.ex"},
       {DarkFlameMaster.Benchmarks.LLM.Qwen4.PLE, "qwen4/ple.ex"},
       {DarkFlameMaster.Benchmarks.LLM.Qwen4.ExpertOffload, "qwen4/expert_offload.ex"},
+      {DarkFlameMaster.Benchmarks.LLM.Qwen4.MemoryPlanner, "qwen4/memory_planner.ex"},
       {DarkFlameMaster.Benchmarks.LLM.Qwen4.Schedule, "qwen4/schedule.ex"},
       {DarkFlameMaster.Benchmarks.LLM.Qwen4.SpeculativeTarget, "qwen4/speculative_target.ex"}
     ] do
@@ -44,6 +45,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     Checkpoint,
     ExpertOffload,
     Layout,
+    MemoryPlanner,
     PLE,
     Schedule,
     SpeculativeTarget
@@ -88,6 +90,19 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
     do: Layout.ngram_head_vocab_sizes(cfg, ple_layer_index)
 
   @doc """
+  Inspects `model_dir` headers only (zero weight I/O) and returns a `%ModelFootprint{}`.
+  """
+  defdelegate footprint(model_dir, opts \\ []), to: MemoryPlanner
+
+  @doc """
+  Computes a pre-flight `%ExecutionPlan{}` (or `%FitError{}`) for `model_dir`
+  with zero weight I/O.
+  """
+  defdelegate plan_memory(model_dir, policy_or_opts \\ [], opts \\ []),
+    to: MemoryPlanner,
+    as: :plan
+
+  @doc """
   Streams the entire 40-layer `Qwen4-35B-A3B-4bit-text` checkpoint directly from safetensors
   shards into exact page-aligned `DFM_ALLOC_PERSISTENT_WEIGHT` GPU buffers.
   """
@@ -96,6 +111,7 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
       opts
       |> Keyword.put_new(:ple_mod, PLE)
       |> Keyword.put_new(:expert_offload_mod, ExpertOffload)
+      |> Keyword.put_new(:memory_planner_mod, MemoryPlanner)
 
     Checkpoint.load_model!(model_dir, opts)
   end
@@ -2048,7 +2064,15 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4 do
 
     {h_final, updated_caches} =
       if ExpertOffload.any_offloaded?(engine.model) do
-        case ExpertOffload.run_prefill_layers(engine, pf, h0, prompt_ids, ids_gpu, pos_gpu, caches) do
+        case ExpertOffload.run_prefill_layers(
+               engine,
+               pf,
+               h0,
+               prompt_ids,
+               ids_gpu,
+               pos_gpu,
+               caches
+             ) do
           {:ok, hf, c_next} ->
             {hf, Map.merge(c_next, %{pos: pos_offset + seq, max_seq: engine.max_seq})}
 

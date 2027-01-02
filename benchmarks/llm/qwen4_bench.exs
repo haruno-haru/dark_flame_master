@@ -5,9 +5,10 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
   @moduledoc false
 
   alias Benchmarks.LLM.Safetensors
-  alias DarkFlameMaster.{GPU, Metal4Plan, Pftrace}
+  alias DarkFlameMaster.{GPU, MemoryPolicy, Metal4Plan, Pftrace}
+  alias DarkFlameMaster.MemoryPolicy.{FitError, FitPlanner, HostCaps}
   alias DarkFlameMaster.Benchmarks.LLM.Qwen4
-  alias DarkFlameMaster.Benchmarks.LLM.Qwen4.PLE
+  alias DarkFlameMaster.Benchmarks.LLM.Qwen4.{MemoryPlanner, PLE}
 
   def main(argv) do
     argv =
@@ -43,7 +44,12 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
           tree_nodes: :integer,
           lm_head_shortlist: :string,
           prefault: :boolean,
-          pftrace: :string
+          pftrace: :string,
+          memory_budget: :string,
+          vram_budget: :string,
+          host_ram_budget: :string,
+          memory_profile: :string,
+          dry_run: :boolean
         ]
       )
 
@@ -72,6 +78,12 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
     expert_io_threads_opt = Keyword.get(opts, :expert_io_threads)
     lm_head_shortlist_opt = resolve_lm_head_shortlist!(Keyword.get(opts, :lm_head_shortlist))
     prefault_opt = Keyword.get(opts, :prefault)
+    memory_budget_opt = Keyword.get(opts, :memory_budget)
+    vram_budget_opt = Keyword.get(opts, :vram_budget)
+    host_ram_budget_opt = Keyword.get(opts, :host_ram_budget)
+    memory_profile_opt = Keyword.get(opts, :memory_profile)
+    dry_run? = Keyword.get(opts, :dry_run, false) == true
+    explicit_max_seq? = Keyword.has_key?(opts, :max_seq)
 
     if ple_mode == nil and (ple_offload_opt != nil or ple_cache_opt != nil) do
       _ = Qwen4.resolve_ple_offload_opts!(ple_offload_opt, ple_cache_opt)
@@ -130,6 +142,9 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
 
     decoder =
       cond do
+        dry_run? ->
+          nil
+
         parity? ->
           fn -> load_optional_decoder(model_dir) end
 
@@ -162,43 +177,184 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4Bench do
         :draft_ahead -> " | spec=draft_ahead(K=#{draft_len}, M=#{tree_nodes})"
       end
 
-    load_opts =
-      case Keyword.get(opts, :gpu_memory_limit_gb) do
-        nil -> []
-        gb -> [gpu_memory_limit: trunc(gb * 1_000_000_000)]
+    has_memory_policy_flags? =
+      dry_run? or memory_budget_opt != nil or vram_budget_opt != nil or
+        host_ram_budget_opt != nil or memory_profile_opt != nil
+
+    {planned_exec, max_seq} =
+      if has_memory_policy_flags? do
+        host_caps = HostCaps.detect!()
+
+        policy_opts =
+          []
+          |> maybe_put_opt(:memory_budget, memory_budget_opt)
+          |> maybe_put_opt(:vram_budget, vram_budget_opt)
+          |> maybe_put_opt(:host_ram_budget, host_ram_budget_opt)
+          |> maybe_put_opt(:profile, memory_profile_opt)
+          |> then(fn po ->
+            case Keyword.get(opts, :gpu_memory_limit_gb) do
+              nil -> po
+              gb -> Keyword.put_new(po, :vram_budget, trunc(gb * 1_000_000_000))
+            end
+          end)
+          |> maybe_put_opt(
+            :ple_offload,
+            case ple_mode do
+              :offload -> true
+              :gpu -> false
+              :auto -> :auto
+              nil -> ple_offload_opt
+            end
+          )
+          |> maybe_put_opt(:ple_cache_mib, ple_cache_opt)
+          |> maybe_put_opt(:expert_offload, expert_offload_opt)
+          |> maybe_put_opt(:expert_cache_mib, expert_cache_opt)
+          |> maybe_put_opt(:expert_io_threads, expert_io_threads_opt)
+          |> maybe_put_opt(:lm_head_shortlist, lm_head_shortlist_opt)
+          |> maybe_put_opt(:prefault_weights, prefault_opt)
+          |> maybe_put_opt(:max_seq, if(explicit_max_seq?, do: max_seq, else: nil))
+
+        policy = MemoryPolicy.resolve!(policy_opts, host_caps)
+
+        fp_opts =
+          [
+            max_seq: max_seq,
+            speculative_mode: spec_mode,
+            draft_len: draft_len,
+            tree_nodes: tree_nodes,
+            metal4_available: host_caps.api == :metal and Metal4Plan.bridge_enabled?()
+          ]
+
+        fp = MemoryPlanner.footprint(model_dir, fp_opts)
+        plan_res = FitPlanner.plan(fp, policy, host_caps: host_caps)
+        IO.puts(FitPlanner.explain(plan_res))
+
+        case plan_res do
+          {:ok, plan} ->
+            {plan, plan.max_seq}
+
+          {:error, %FitError{} = err} ->
+            raise err
+        end
+      else
+        {nil, max_seq}
       end
-      |> then(fn lo ->
-        lo = if ple_mode != nil, do: Keyword.put(lo, :ple_mode, ple_mode), else: lo
 
-        lo =
-          if ple_offload_opt != nil, do: Keyword.put(lo, :ple_offload, ple_offload_opt), else: lo
+    if dry_run? do
+      :ok
+    else
+      run_live_benchmark(
+        model_dir,
+        cfg,
+        decoder,
+        opts,
+        max_seq,
+        gen_tokens,
+        block_layers,
+        runs,
+        parity?,
+        parity_ref,
+        profile?,
+        sync_modes,
+        show_all?,
+        spec_mode,
+        spec_opts,
+        spec_str,
+        draft_len,
+        tree_nodes,
+        prompt_lens,
+        pftrace_path,
+        ple_mode,
+        ple_offload_opt,
+        ple_cache_opt,
+        expert_offload_opt,
+        expert_cache_opt,
+        expert_io_threads_opt,
+        lm_head_shortlist_opt,
+        prefault_opt,
+        planned_exec
+      )
+    end
+  end
 
-        lo = if ple_cache_opt != nil, do: Keyword.put(lo, :ple_cache_mib, ple_cache_opt), else: lo
+  defp maybe_put_opt(acc, _key, nil), do: acc
+  defp maybe_put_opt(acc, key, val), do: Keyword.put(acc, key, val)
 
-        lo =
-          if expert_offload_opt != nil,
-            do: Keyword.put(lo, :expert_offload, expert_offload_opt),
+  defp run_live_benchmark(
+         model_dir,
+         _cfg,
+         decoder,
+         opts,
+         max_seq,
+         gen_tokens,
+         block_layers,
+         runs,
+         parity?,
+         parity_ref,
+         profile?,
+         sync_modes,
+         show_all?,
+         spec_mode,
+         spec_opts,
+         spec_str,
+         draft_len,
+         tree_nodes,
+         prompt_lens,
+         pftrace_path,
+         ple_mode,
+         ple_offload_opt,
+         ple_cache_opt,
+         expert_offload_opt,
+         expert_cache_opt,
+         expert_io_threads_opt,
+         lm_head_shortlist_opt,
+         prefault_opt,
+         planned_exec
+       ) do
+    load_opts =
+      if planned_exec != nil do
+        MemoryPlanner.plan_to_load_opts(planned_exec)
+      else
+        case Keyword.get(opts, :gpu_memory_limit_gb) do
+          nil -> []
+          gb -> [gpu_memory_limit: trunc(gb * 1_000_000_000)]
+        end
+        |> then(fn lo ->
+          lo = if ple_mode != nil, do: Keyword.put(lo, :ple_mode, ple_mode), else: lo
+
+          lo =
+            if ple_offload_opt != nil,
+              do: Keyword.put(lo, :ple_offload, ple_offload_opt),
+              else: lo
+
+          lo =
+            if ple_cache_opt != nil, do: Keyword.put(lo, :ple_cache_mib, ple_cache_opt), else: lo
+
+          lo =
+            if expert_offload_opt != nil,
+              do: Keyword.put(lo, :expert_offload, expert_offload_opt),
+              else: lo
+
+          lo =
+            if expert_cache_opt != nil,
+              do: Keyword.put(lo, :expert_cache_mib, expert_cache_opt),
+              else: lo
+
+          lo =
+            if expert_io_threads_opt != nil,
+              do: Keyword.put(lo, :expert_io_threads, expert_io_threads_opt),
+              else: lo
+
+          lo =
+            if lm_head_shortlist_opt != nil,
+              do: Keyword.put(lo, :lm_head_shortlist, lm_head_shortlist_opt),
+              else: lo
+
+          if prefault_opt != nil,
+            do: Keyword.put(lo, :prefault, prefault_opt),
             else: lo
-
-        lo =
-          if expert_cache_opt != nil,
-            do: Keyword.put(lo, :expert_cache_mib, expert_cache_opt),
-            else: lo
-
-        lo =
-          if expert_io_threads_opt != nil,
-            do: Keyword.put(lo, :expert_io_threads, expert_io_threads_opt),
-            else: lo
-
-        lo =
-          if lm_head_shortlist_opt != nil,
-            do: Keyword.put(lo, :lm_head_shortlist, lm_head_shortlist_opt),
-            else: lo
-
-        if prefault_opt != nil,
-          do: Keyword.put(lo, :prefault, prefault_opt),
-          else: lo
-      end)
+        end)
+      end
 
     info_opts =
       load_opts
