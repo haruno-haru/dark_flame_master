@@ -165,6 +165,204 @@ static inline DfmMoePairAcc dfm_moe_w4_pair_quad_sym(
     return acc;
 }
 
+template <uint LANES_PER_ROW>
+__attribute__((always_inline)) static inline float dfm_moe_reduce_lanes(float4 acc4) {
+    float acc = (acc4.x + acc4.y) + (acc4.z + acc4.w);
+    acc += simd_shuffle_xor(acc, 1);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 4);
+    if constexpr (LANES_PER_ROW >= 16u) {
+        acc += simd_shuffle_xor(acc, 8);
+    }
+    if constexpr (LANES_PER_ROW >= 32u) {
+        acc += simd_shuffle_xor(acc, 16);
+    }
+    return acc;
+}
+
+template <typename T>
+__attribute__((always_inline)) static inline float dfm_moe_swiglu_scalar(
+    float gv,
+    float uv,
+    bool silu_on_up,
+    bool round_step
+) {
+    float gf = float(T(gv));
+    float uf = float(T(uv));
+    float a = silu_on_up ? uf : gf;
+    float b = silu_on_up ? gf : uf;
+    if (round_step) {
+        float sg = float(T(1.0f / (1.0f + exp(-a))));
+        float si = float(T(a * sg));
+        return si * b;
+    }
+    return (a / (1.0f + exp(-a))) * b;
+}
+
+template <typename T, uint LANES_PER_ROW>
+__attribute__((always_inline)) static inline void dfm_moe_glu_reduce_and_store(
+    float4 acc_g,
+    float4 acc_u,
+    device T *out,
+    uint pair,
+    uint r,
+    uint N,
+    uint flags,
+    uint lane_in_row
+) {
+    float gsum = dfm_moe_reduce_lanes<LANES_PER_ROW>(acc_g);
+    float usum = dfm_moe_reduce_lanes<LANES_PER_ROW>(acc_u);
+    if (lane_in_row == 0u) {
+        bool silu_on_up = (flags & 1u) != 0u;
+        bool round_step = (flags & 2u) != 0u;
+        float act = dfm_moe_swiglu_scalar<T>(gsum, usum, silu_on_up, round_step);
+        out[ulong(pair) * ulong(N) + ulong(r)] = T(act);
+    }
+}
+
+__attribute__((always_inline)) static inline float dfm_moe_round_dtype(float v, uint dtype) {
+    if (dtype == 0u) return float(bfloat(v));
+    if (dtype == 1u) return float(half(v));
+    return v;
+}
+
+template <typename T, bool RV_IS_T>
+__attribute__((always_inline)) static inline float dfm_moe_apply_res_gate(
+    float rv,
+    const device uchar *gate_buf,
+    uint rg_fl,
+    uint rv_dtype,
+    ulong m,
+    ulong o_idx
+) {
+    uint rg_mode = rg_fl & 3u;
+    if (rg_mode != 0u) {
+        bool rg_bcast = ((rg_fl >> 2) & 1u) != 0u;
+        uint rg_dt = (rg_fl >> 3) & 3u;
+        bool rg_round = ((rg_fl >> 5) & 1u) != 0u;
+        ulong g_idx = rg_bcast ? m : o_idx;
+        float gv = dfm_moe_read_f32(gate_buf, g_idx, rg_dt);
+        if (rg_mode == 2u) {
+            gv = 1.0f / (1.0f + exp(-gv));
+            if (rg_round) gv = dfm_moe_round_dtype(gv, rg_dt);
+        }
+        rv = rv * gv;
+        if (rg_round) {
+            if constexpr (RV_IS_T) {
+                rv = float(T(rv));
+            } else {
+                rv = dfm_moe_round_dtype(rv, rv_dtype);
+            }
+        }
+    }
+    return rv;
+}
+
+template <typename T, bool INPLACE>
+__attribute__((always_inline)) static inline void dfm_moe_combine_epilogue(
+    float total,
+    const device uchar *res,
+    device T *out,
+    const device uchar *res_gate,
+    constant GatherQmmCombineParams &p,
+    uint m,
+    uint r
+) {
+    ulong o_idx = ulong(m) * ulong(p.N) + ulong(r);
+    bool has_res = INPLACE || (p.epilogue == 1u);
+    if (has_res) {
+        float rv = INPLACE ? float(out[o_idx]) : dfm_moe_read_f32(res, o_idx, p.res_dtype);
+        uint rg_fl = p.res_gate_flags;
+        rv = dfm_moe_apply_res_gate<T, false>(rv, res_gate, rg_fl, p.res_dtype, ulong(m), o_idx);
+        if (((rg_fl >> 6) & 1u) != 0u) total = float(T(total));
+        total += rv;
+    }
+    out[o_idx] = T(total);
+}
+
+template <typename T, bool INPLACE, uint LANES_PER_ROW>
+__attribute__((always_inline)) static inline void dfm_moe_combine_shared_epilogue(
+    float total,
+    float sh_acc,
+    const device uchar *sh_gate,
+    const device T *hc_base,
+    const device T *hc_scale,
+    device T *out,
+    constant GatherQmmCombineSharedParams &p,
+    uint m,
+    uint r,
+    uint row_in_sg,
+    uint lane_in_row,
+    bool has_hc,
+    bool hc_round_act
+) {
+    float mlp_v = 0.0f;
+    if (lane_in_row == 0u) {
+        ulong o_idx = ulong(m) * ulong(p.N) + ulong(r);
+        float rv = float(T(sh_acc));
+        uint rg_fl = p.res_gate_flags;
+        rv = dfm_moe_apply_res_gate<T, true>(rv, sh_gate, rg_fl, 0u, ulong(m), o_idx);
+        if (((rg_fl >> 6) & 1u) != 0u) total = float(T(total));
+        mlp_v = float(T(total + rv));
+        if (!has_hc) {
+            out[o_idx] = T(mlp_v);
+        }
+    }
+
+    if (has_hc) {
+        float src_v = simd_shuffle(mlp_v, row_in_sg * LANES_PER_ROW);
+        uint G = p.hc_G;
+        float s_div = (p.hc_act_mode == 1u)
+            ? (hc_round_act ? float(T(as_type<float>(p.hc_sdiv_bits))) : as_type<float>(p.hc_sdiv_bits))
+            : 1.0f;
+        float s_mul = (p.hc_act_mode == 1u)
+            ? (hc_round_act ? float(T(as_type<float>(p.hc_smul_bits))) : as_type<float>(p.hc_smul_bits))
+            : 1.0f;
+        ulong s_base = ulong(m) * ulong(p.hc_s_stride) + ulong(p.hc_s_off);
+        ulong bg_base = ulong(m) * ulong(G) * ulong(p.N) + ulong(r);
+
+        for (uint g = lane_in_row; g < G; g += LANES_PER_ROW) {
+            float gv = float(hc_scale[s_base + ulong(g)]);
+            if (p.hc_act_mode == 1u) {
+                float sc = hc_round_act ? float(T(gv / s_div)) : (gv / s_div);
+                float sg = 1.0f / (1.0f + exp(-sc));
+                if (hc_round_act) sg = float(T(sg));
+                gv = s_mul * sg;
+                if (hc_round_act) gv = float(T(gv));
+            }
+            ulong h_off = bg_base + ulong(g) * ulong(p.N);
+            float bv = INPLACE ? float(out[h_off]) : float(hc_base[h_off]);
+            float prod = hc_round_act ? float(T(src_v * gv)) : (src_v * gv);
+            out[h_off] = T(bv + prod);
+        }
+    }
+}
+
+template <typename T, uint BN>
+__attribute__((always_inline)) static inline void dfm_moe_zero_oob_tile(
+    const device uint *sorted_pairs,
+    device T *out,
+    uint start,
+    uint count,
+    uint n0,
+    uint N,
+    uint pairs,
+    uint tid
+) {
+    constexpr uint BN_SHIFT = (BN == 64u) ? 6u : 5u;
+    uint total = count * BN;
+    for (uint i = tid; i < total; i += 128u) {
+        uint ci = i >> BN_SHIFT;
+        uint col = n0 + (i & (BN - 1u));
+        if (col < N) {
+            uint pair = sorted_pairs[start + ci];
+            if (pair < pairs) {
+                out[ulong(pair) * ulong(N) + ulong(col)] = T(0.0f);
+            }
+        }
+    }
+}
+
 template <typename T, uint LANES_PER_ROW>
 __attribute__((always_inline)) static inline float dfm_moe_dot_w4g64_row(
     const device T *x_row,
@@ -206,25 +404,252 @@ __attribute__((always_inline)) static inline float dfm_moe_dot_w4g64_row(
         }
     }
 
-    float acc = (acc4.x + acc4.y) + (acc4.z + acc4.w);
-    acc += simd_shuffle_xor(acc, 1);
-    acc += simd_shuffle_xor(acc, 2);
-    acc += simd_shuffle_xor(acc, 4);
-    if constexpr (LANES_PER_ROW >= 16u) {
-        acc += simd_shuffle_xor(acc, 8);
+    return dfm_moe_reduce_lanes<LANES_PER_ROW>(acc4);
+}
+
+template <typename T, uint LANES_PER_ROW>
+__attribute__((always_inline)) static inline float dfm_moe_dot_w3_row(
+    const device T *x_row,
+    const device uint *w_row,
+    const device T *s_r,
+    const device T *b_r,
+    uint K,
+    uint group_size,
+    bool has_bias,
+    uint lane_in_row
+) {
+    uint k_blks = K >> 5;
+    uint qg_shift = dfm_qg_shift_w4(group_size);
+    float4 acc4 = float4(0.0f);
+
+    if ((ulong(x_row) & 7ul) == 0ul) {
+        using Vec4 = vec<T, 4>;
+        const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x_row);
+        if (has_bias) {
+            for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
+                uint g = q >> qg_shift;
+                float sc = float(s_r[g]);
+                float bi = float(b_r[g]);
+                const device uint *wp = w_row + q * 3u;
+                uint v0, v1, v2, v3;
+                dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                uint xb = q << 3;
+                acc4 = fma(float4(x4[xb + 0u]), fma(dfm_unpack_w3_lo4(v0), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 1u]), fma(dfm_unpack_w3_hi4(v0), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 2u]), fma(dfm_unpack_w3_lo4(v1), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 3u]), fma(dfm_unpack_w3_hi4(v1), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 4u]), fma(dfm_unpack_w3_lo4(v2), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 5u]), fma(dfm_unpack_w3_hi4(v2), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 6u]), fma(dfm_unpack_w3_lo4(v3), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 7u]), fma(dfm_unpack_w3_hi4(v3), sc, bi), acc4);
+            }
+        } else {
+            for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
+                uint g = q >> qg_shift;
+                float sc = float(s_r[g]);
+                const device uint *wp = w_row + q * 3u;
+                uint v0, v1, v2, v3;
+                dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                uint xb = q << 3;
+                acc4 = fma(float4(x4[xb + 0u]), (dfm_unpack_w3_lo4(v0) - 4.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 1u]), (dfm_unpack_w3_hi4(v0) - 4.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 2u]), (dfm_unpack_w3_lo4(v1) - 4.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 3u]), (dfm_unpack_w3_hi4(v1) - 4.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 4u]), (dfm_unpack_w3_lo4(v2) - 4.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 5u]), (dfm_unpack_w3_hi4(v2) - 4.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 6u]), (dfm_unpack_w3_lo4(v3) - 4.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 7u]), (dfm_unpack_w3_hi4(v3) - 4.0f) * sc, acc4);
+            }
+        }
+    } else {
+        for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
+            uint k_off = q << 5;
+            uint g = q >> qg_shift;
+            float sc = float(s_r[g]);
+            float bi = has_bias ? float(b_r[g]) : 0.0f;
+            const device uint *wp = w_row + q * 3u;
+            uint v0, v1, v2, v3;
+            dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+            float4 w0 = has_bias ? fma(dfm_unpack_w3_lo4(v0), sc, bi) : ((dfm_unpack_w3_lo4(v0) - 4.0f) * sc);
+            float4 w1 = has_bias ? fma(dfm_unpack_w3_hi4(v0), sc, bi) : ((dfm_unpack_w3_hi4(v0) - 4.0f) * sc);
+            float4 w2 = has_bias ? fma(dfm_unpack_w3_lo4(v1), sc, bi) : ((dfm_unpack_w3_lo4(v1) - 4.0f) * sc);
+            float4 w3 = has_bias ? fma(dfm_unpack_w3_hi4(v1), sc, bi) : ((dfm_unpack_w3_hi4(v1) - 4.0f) * sc);
+            float4 w4 = has_bias ? fma(dfm_unpack_w3_lo4(v2), sc, bi) : ((dfm_unpack_w3_lo4(v2) - 4.0f) * sc);
+            float4 w5 = has_bias ? fma(dfm_unpack_w3_hi4(v2), sc, bi) : ((dfm_unpack_w3_hi4(v2) - 4.0f) * sc);
+            float4 w6 = has_bias ? fma(dfm_unpack_w3_lo4(v3), sc, bi) : ((dfm_unpack_w3_lo4(v3) - 4.0f) * sc);
+            float4 w7 = has_bias ? fma(dfm_unpack_w3_hi4(v3), sc, bi) : ((dfm_unpack_w3_hi4(v3) - 4.0f) * sc);
+            acc4 = fma(float4(x_row[k_off + 0u],  x_row[k_off + 1u],  x_row[k_off + 2u],  x_row[k_off + 3u]),  w0, acc4);
+            acc4 = fma(float4(x_row[k_off + 4u],  x_row[k_off + 5u],  x_row[k_off + 6u],  x_row[k_off + 7u]),  w1, acc4);
+            acc4 = fma(float4(x_row[k_off + 8u],  x_row[k_off + 9u],  x_row[k_off + 10u], x_row[k_off + 11u]), w2, acc4);
+            acc4 = fma(float4(x_row[k_off + 12u], x_row[k_off + 13u], x_row[k_off + 14u], x_row[k_off + 15u]), w3, acc4);
+            acc4 = fma(float4(x_row[k_off + 16u], x_row[k_off + 17u], x_row[k_off + 18u], x_row[k_off + 19u]), w4, acc4);
+            acc4 = fma(float4(x_row[k_off + 20u], x_row[k_off + 21u], x_row[k_off + 22u], x_row[k_off + 23u]), w5, acc4);
+            acc4 = fma(float4(x_row[k_off + 24u], x_row[k_off + 25u], x_row[k_off + 26u], x_row[k_off + 27u]), w6, acc4);
+            acc4 = fma(float4(x_row[k_off + 28u], x_row[k_off + 29u], x_row[k_off + 30u], x_row[k_off + 31u]), w7, acc4);
+        }
     }
-    if constexpr (LANES_PER_ROW >= 32u) {
-        acc += simd_shuffle_xor(acc, 16);
+
+    return dfm_moe_reduce_lanes<LANES_PER_ROW>(acc4);
+}
+
+template <typename T, uint LANES_PER_ROW>
+__attribute__((always_inline)) static inline float dfm_moe_dot_w6_row(
+    const device T *x_row,
+    const device uint *w_row,
+    const device T *s_r,
+    const device T *b_r,
+    uint K,
+    uint group_size,
+    bool has_bias,
+    uint lane_in_row
+) {
+    uint k_blks = K >> 5;
+    uint qg_shift = dfm_qg_shift_w4(group_size);
+    float4 acc4 = float4(0.0f);
+
+    if ((ulong(x_row) & 7ul) == 0ul) {
+        using Vec4 = vec<T, 4>;
+        const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x_row);
+        if (has_bias) {
+            for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
+                uint g = q >> qg_shift;
+                float sc = float(s_r[g]);
+                float bi = float(b_r[g]);
+                const device uint *wp = w_row + q * 6u;
+                uint v0, v1, v2, v3, v4, v5, v6, v7;
+                dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                dfm_split_3words_to_4x24(wp[3], wp[4], wp[5], v4, v5, v6, v7);
+                uint xb = q << 3;
+                acc4 = fma(float4(x4[xb + 0u]), fma(dfm_unpack_w6_4(v0), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 1u]), fma(dfm_unpack_w6_4(v1), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 2u]), fma(dfm_unpack_w6_4(v2), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 3u]), fma(dfm_unpack_w6_4(v3), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 4u]), fma(dfm_unpack_w6_4(v4), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 5u]), fma(dfm_unpack_w6_4(v5), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 6u]), fma(dfm_unpack_w6_4(v6), sc, bi), acc4);
+                acc4 = fma(float4(x4[xb + 7u]), fma(dfm_unpack_w6_4(v7), sc, bi), acc4);
+            }
+        } else {
+            for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
+                uint g = q >> qg_shift;
+                float sc = float(s_r[g]);
+                const device uint *wp = w_row + q * 6u;
+                uint v0, v1, v2, v3, v4, v5, v6, v7;
+                dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+                dfm_split_3words_to_4x24(wp[3], wp[4], wp[5], v4, v5, v6, v7);
+                uint xb = q << 3;
+                acc4 = fma(float4(x4[xb + 0u]), (dfm_unpack_w6_4(v0) - 32.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 1u]), (dfm_unpack_w6_4(v1) - 32.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 2u]), (dfm_unpack_w6_4(v2) - 32.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 3u]), (dfm_unpack_w6_4(v3) - 32.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 4u]), (dfm_unpack_w6_4(v4) - 32.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 5u]), (dfm_unpack_w6_4(v5) - 32.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 6u]), (dfm_unpack_w6_4(v6) - 32.0f) * sc, acc4);
+                acc4 = fma(float4(x4[xb + 7u]), (dfm_unpack_w6_4(v7) - 32.0f) * sc, acc4);
+            }
+        }
+    } else {
+        for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
+            uint k_off = q << 5;
+            uint g = q >> qg_shift;
+            float sc = float(s_r[g]);
+            float bi = has_bias ? float(b_r[g]) : 0.0f;
+            const device uint *wp = w_row + q * 6u;
+            uint v0, v1, v2, v3, v4, v5, v6, v7;
+            dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
+            dfm_split_3words_to_4x24(wp[3], wp[4], wp[5], v4, v5, v6, v7);
+            float4 w0 = has_bias ? fma(dfm_unpack_w6_4(v0), sc, bi) : ((dfm_unpack_w6_4(v0) - 32.0f) * sc);
+            float4 w1 = has_bias ? fma(dfm_unpack_w6_4(v1), sc, bi) : ((dfm_unpack_w6_4(v1) - 32.0f) * sc);
+            float4 w2 = has_bias ? fma(dfm_unpack_w6_4(v2), sc, bi) : ((dfm_unpack_w6_4(v2) - 32.0f) * sc);
+            float4 w3 = has_bias ? fma(dfm_unpack_w6_4(v3), sc, bi) : ((dfm_unpack_w6_4(v3) - 32.0f) * sc);
+            float4 w4 = has_bias ? fma(dfm_unpack_w6_4(v4), sc, bi) : ((dfm_unpack_w6_4(v4) - 32.0f) * sc);
+            float4 w5 = has_bias ? fma(dfm_unpack_w6_4(v5), sc, bi) : ((dfm_unpack_w6_4(v5) - 32.0f) * sc);
+            float4 w6 = has_bias ? fma(dfm_unpack_w6_4(v6), sc, bi) : ((dfm_unpack_w6_4(v6) - 32.0f) * sc);
+            float4 w7 = has_bias ? fma(dfm_unpack_w6_4(v7), sc, bi) : ((dfm_unpack_w6_4(v7) - 32.0f) * sc);
+            acc4 = fma(float4(x_row[k_off + 0u],  x_row[k_off + 1u],  x_row[k_off + 2u],  x_row[k_off + 3u]),  w0, acc4);
+            acc4 = fma(float4(x_row[k_off + 4u],  x_row[k_off + 5u],  x_row[k_off + 6u],  x_row[k_off + 7u]),  w1, acc4);
+            acc4 = fma(float4(x_row[k_off + 8u],  x_row[k_off + 9u],  x_row[k_off + 10u], x_row[k_off + 11u]), w2, acc4);
+            acc4 = fma(float4(x_row[k_off + 12u], x_row[k_off + 13u], x_row[k_off + 14u], x_row[k_off + 15u]), w3, acc4);
+            acc4 = fma(float4(x_row[k_off + 16u], x_row[k_off + 17u], x_row[k_off + 18u], x_row[k_off + 19u]), w4, acc4);
+            acc4 = fma(float4(x_row[k_off + 20u], x_row[k_off + 21u], x_row[k_off + 22u], x_row[k_off + 23u]), w5, acc4);
+            acc4 = fma(float4(x_row[k_off + 24u], x_row[k_off + 25u], x_row[k_off + 26u], x_row[k_off + 27u]), w6, acc4);
+            acc4 = fma(float4(x_row[k_off + 28u], x_row[k_off + 29u], x_row[k_off + 30u], x_row[k_off + 31u]), w7, acc4);
+        }
     }
-    return acc;
+
+    return dfm_moe_reduce_lanes<LANES_PER_ROW>(acc4);
+}
+
+template <typename T, uint LANES_PER_ROW>
+__attribute__((always_inline)) static inline float dfm_moe_dot_w4_row(
+    const device T *x_row,
+    const device uint *w_row,
+    const device T *s_r,
+    const device T *b_r,
+    uint K,
+    uint group_size,
+    bool has_bias,
+    uint lane_in_row
+) {
+    uint k_blks = K >> 5;
+    uint qg_shift = dfm_qg_shift_w4(group_size);
+    float4 acc4 = float4(0.0f);
+    for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
+        uint g = q >> qg_shift;
+        float sc = float(s_r[g]);
+        float bi = has_bias ? float(b_r[g]) : 0.0f;
+        const device uint *wp = w_row + (q << 2);
+        uint4 wd = uint4(wp[0], wp[1], wp[2], wp[3]);
+        if ((ulong(x_row) & 7ul) == 0ul) {
+            using Vec4 = vec<T, 4>;
+            const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x_row);
+            acc4 = has_bias
+                ? dfm_moe_w4_quad_aff(wd, sc, bi, x4, q << 3, acc4)
+                : dfm_moe_w4_quad_sym(wd, sc, x4, q << 3, acc4);
+        } else {
+            acc4 = dfm_moe_w4_quad_scalar(wd, sc, bi, has_bias, x_row, q << 5, acc4);
+        }
+    }
+    return dfm_moe_reduce_lanes<LANES_PER_ROW>(acc4);
+}
+
+template <typename T, uint LANES_PER_ROW>
+__attribute__((always_inline)) static inline float dfm_moe_dot_w8_row(
+    const device T *x_row,
+    const device uint *w_row,
+    const device T *s_r,
+    const device T *b_r,
+    uint K,
+    uint group_size,
+    bool has_bias,
+    uint lane_in_row
+) {
+    uint k_blks = K >> 5;
+    uint qg_shift = dfm_qg_shift_w4(group_size);
+    float sub_bias = has_bias ? 0.0f : 128.0f;
+    float4 acc4 = float4(0.0f);
+    for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
+        uint g = q >> qg_shift;
+        float sc = float(s_r[g]);
+        float bi = has_bias ? float(b_r[g]) : 0.0f;
+        const device uint *wp = w_row + (q << 3);
+        uint k_off = q << 5;
+        for (uint wi = 0u; wi < 8u; wi++) {
+            float4 qv = dfm_unpack_w8_4(wp[wi], sub_bias);
+            float4 wv = has_bias ? fma(qv, sc, bi) : (qv * sc);
+            uint ko = k_off + wi * 4u;
+            acc4 = fma(float4(x_row[ko + 0u], x_row[ko + 1u], x_row[ko + 2u], x_row[ko + 3u]), wv, acc4);
+        }
+    }
+    return dfm_moe_reduce_lanes<LANES_PER_ROW>(acc4);
 }
 
 /* =========================================================================
- * 1. General Single Gather W4 g64 Decode Kernel (arbitrary E, N, K%64==0)
+ * 1. General Single Gather Decode Kernels (W4 g64, W3 & W6 g32/g64/g128)
  * ========================================================================= */
 
-template <typename T, uint LANES_PER_ROW>
-static inline void dfm_gather_qmm_dec_lanes(
+template <typename T, int BITS, uint LANES_PER_ROW>
+__attribute__((always_inline)) static inline void dfm_gather_qmm_dec_lanes(
     const device T *x,
     const device uint *w_packed,
     const device T *scales,
@@ -269,24 +694,39 @@ static inline void dfm_gather_qmm_dec_lanes(
     uint e = uint(raw_e);
     uint x_r = uint(raw_x);
     uint K = p.K;
-    uint k_words = K >> 3;
-    uint num_groups = K >> 6;
     bool has_bias = (p.has_bias != 0u);
-
     ulong e_row = ulong(e) * ulong(p.N) + ulong(r);
-    const device uint4 *w4 = reinterpret_cast<const device uint4 *>(w_packed + e_row * ulong(k_words));
-    const device T *s_r = scales + e_row * ulong(num_groups);
-    const device T *b_r = has_bias ? (biases + e_row * ulong(num_groups)) : s_r;
     const device T *x_row = x + ulong(x_r) * ulong(K);
 
-    float acc = dfm_moe_dot_w4g64_row<T, LANES_PER_ROW>(x_row, w4, s_r, b_r, K, has_bias, lane_in_row);
+    float acc;
+    if constexpr (BITS == 4) {
+        uint k_words = K >> 3;
+        uint num_groups = K >> 6;
+        const device uint4 *w4 = reinterpret_cast<const device uint4 *>(w_packed + e_row * ulong(k_words));
+        const device T *s_r = scales + e_row * ulong(num_groups);
+        const device T *b_r = has_bias ? (biases + e_row * ulong(num_groups)) : s_r;
+        acc = dfm_moe_dot_w4g64_row<T, LANES_PER_ROW>(x_row, w4, s_r, b_r, K, has_bias, lane_in_row);
+    } else {
+        uint gs = p.pad0;
+        uint gs_shift = 5u + dfm_qg_shift_w4(gs);
+        uint k_words = (K * uint(BITS)) >> 5;
+        uint num_groups = K >> gs_shift;
+        const device uint *w_row = w_packed + e_row * ulong(k_words);
+        const device T *s_r = scales + e_row * ulong(num_groups);
+        const device T *b_r = has_bias ? (biases + e_row * ulong(num_groups)) : s_r;
+        if constexpr (BITS == 3) {
+            acc = dfm_moe_dot_w3_row<T, LANES_PER_ROW>(x_row, w_row, s_r, b_r, K, gs, has_bias, lane_in_row);
+        } else {
+            acc = dfm_moe_dot_w6_row<T, LANES_PER_ROW>(x_row, w_row, s_r, b_r, K, gs, has_bias, lane_in_row);
+        }
+    }
     if (lane_in_row == 0u) {
         out[ulong(pair) * ulong(p.N) + ulong(r)] = T(acc);
     }
 }
 
-template <typename T>
-__attribute__((always_inline)) static inline void dfm_gather_qmm_w4g64_dec_impl(
+template <typename T, int BITS>
+__attribute__((always_inline)) static inline void dfm_gather_qmm_dec_impl(
     const device T *x,
     const device uint *w_packed,
     const device T *scales,
@@ -302,16 +742,16 @@ __attribute__((always_inline)) static inline void dfm_gather_qmm_w4g64_dec_impl(
 ) {
     uint num_sgs = tg_size >> 5;
     if (p.lanes_per_row == 8u) {
-        dfm_gather_qmm_dec_lanes<T, 8u>(x, w_packed, scales, biases, rhs_idx, lhs_idx, out, p, tgid, sid, lid, num_sgs);
+        dfm_gather_qmm_dec_lanes<T, BITS, 8u>(x, w_packed, scales, biases, rhs_idx, lhs_idx, out, p, tgid, sid, lid, num_sgs);
     } else if (p.lanes_per_row == 16u) {
-        dfm_gather_qmm_dec_lanes<T, 16u>(x, w_packed, scales, biases, rhs_idx, lhs_idx, out, p, tgid, sid, lid, num_sgs);
+        dfm_gather_qmm_dec_lanes<T, BITS, 16u>(x, w_packed, scales, biases, rhs_idx, lhs_idx, out, p, tgid, sid, lid, num_sgs);
     } else {
-        dfm_gather_qmm_dec_lanes<T, 32u>(x, w_packed, scales, biases, rhs_idx, lhs_idx, out, p, tgid, sid, lid, num_sgs);
+        dfm_gather_qmm_dec_lanes<T, BITS, 32u>(x, w_packed, scales, biases, rhs_idx, lhs_idx, out, p, tgid, sid, lid, num_sgs);
     }
 }
 
-#define DEFINE_GATHER_QMM_W4G64_DEC(SFX, T)                                               \
-kernel void dfm_m4_gather_qmm_w4g64_dec_##SFX(                                            \
+#define DEFINE_GATHER_QMM_DEC(WNAME, BITS, SFX, T)                                        \
+kernel void dfm_m4_gather_qmm_##WNAME##_dec_##SFX(                                        \
     const device T *x [[buffer(0)]],                                                      \
     const device uint *w [[buffer(1)]],                                                   \
     const device T *s [[buffer(2)]],                                                      \
@@ -325,13 +765,17 @@ kernel void dfm_m4_gather_qmm_w4g64_dec_##SFX(                                  
     uint lid [[thread_index_in_simdgroup]],                                               \
     uint2 tg_size [[threads_per_threadgroup]]                                             \
 ) {                                                                                       \
-    dfm_gather_qmm_w4g64_dec_impl<T>(                                                     \
+    dfm_gather_qmm_dec_impl<T, BITS>(                                                     \
         x, w, s, b, rhs_idx, lhs_idx, out, p, tgid, sid, lid, tg_size.x                   \
     );                                                                                    \
 }
 
-DEFINE_GATHER_QMM_W4G64_DEC(bf16, bfloat)
-DEFINE_GATHER_QMM_W4G64_DEC(f16,  half)
+DEFINE_GATHER_QMM_DEC(w4g64, 4, bf16, bfloat)
+DEFINE_GATHER_QMM_DEC(w4g64, 4, f16,  half)
+DEFINE_GATHER_QMM_DEC(w3,    3, bf16, bfloat)
+DEFINE_GATHER_QMM_DEC(w3,    3, f16,  half)
+DEFINE_GATHER_QMM_DEC(w6,    6, bf16, bfloat)
+DEFINE_GATHER_QMM_DEC(w6,    6, f16,  half)
 
 /* =========================================================================
  * 2. Fused Zero-SMEM Decode Dispatch 1: Gate + Up + SwiGLU (Stacked & Paired)
@@ -380,7 +824,6 @@ static inline void dfm_gather_qmm_glu_lanes(
     uint num_groups = K >> 6;
     bool has_bias = (p.has_bias != 0u);
     bool is_paired = (p.is_paired != 0u);
-    bool silu_on_up = (p.flags & 1u) != 0u;
 
     ulong g_row = ulong(e) * ulong(p.w_rows) + ulong(p.gate_off + r);
     ulong u_row = is_paired
@@ -440,39 +883,7 @@ static inline void dfm_gather_qmm_glu_lanes(
         }
     }
 
-    float gsum = (acc.g.x + acc.g.y) + (acc.g.z + acc.g.w);
-    float usum = (acc.u.x + acc.u.y) + (acc.u.z + acc.u.w);
-    gsum += simd_shuffle_xor(gsum, 1);
-    usum += simd_shuffle_xor(usum, 1);
-    gsum += simd_shuffle_xor(gsum, 2);
-    usum += simd_shuffle_xor(usum, 2);
-    gsum += simd_shuffle_xor(gsum, 4);
-    usum += simd_shuffle_xor(usum, 4);
-    if constexpr (LANES_PER_ROW >= 16u) {
-        gsum += simd_shuffle_xor(gsum, 8);
-        usum += simd_shuffle_xor(usum, 8);
-    }
-    if constexpr (LANES_PER_ROW >= 32u) {
-        gsum += simd_shuffle_xor(gsum, 16);
-        usum += simd_shuffle_xor(usum, 16);
-    }
-
-    if (lane_in_row == 0u) {
-        float gf = float(T(gsum));
-        float uf = float(T(usum));
-        bool round_step = (p.flags & 2u) != 0u;
-        float a = silu_on_up ? uf : gf;
-        float b = silu_on_up ? gf : uf;
-        float act;
-        if (round_step) {
-            float sg = float(T(1.0f / (1.0f + exp(-a))));
-            float si = float(T(a * sg));
-            act = si * b;
-        } else {
-            act = (a / (1.0f + exp(-a))) * b;
-        }
-        out[ulong(pair) * ulong(p.N) + ulong(r)] = T(act);
-    }
+    dfm_moe_glu_reduce_and_store<T, LANES_PER_ROW>(acc.g, acc.u, out, pair, r, p.N, p.flags, lane_in_row);
 }
 
 template <typename T>
@@ -531,14 +942,8 @@ DEFINE_GATHER_QMM_W4G64_GLU(f16,  half)
  * 3. Fused Zero-SMEM Decode Dispatch 2: Down-Proj + Weighted Combine (+ Res)
  * ========================================================================= */
 
-static inline float dfm_moe_round_dtype(float v, uint dtype) {
-    if (dtype == 0u) return float(bfloat(v));
-    if (dtype == 1u) return float(half(v));
-    return v;
-}
-
-template <typename T, bool INPLACE, uint LANES_PER_ROW>
-static inline void dfm_gather_qmm_combine_lanes(
+template <typename T, int BITS, bool INPLACE, uint LANES_PER_ROW>
+__attribute__((always_inline)) static inline void dfm_gather_qmm_combine_lanes(
     const device T *mid,
     const device uint *down_w,
     const device T *down_s,
@@ -563,9 +968,10 @@ static inline void dfm_gather_qmm_combine_lanes(
     if (m >= p.M || r >= p.N) return;
 
     uint K = p.K;
-    uint k_words = K >> 3;
-    uint num_groups = K >> 6;
-    bool has_bias = (p.has_bias != 0u);
+    uint gs = (BITS == 4) ? 64u : dfm_decode_gsize_code((p.has_bias >> 1) & 3u);
+    uint k_words = (BITS == 4) ? (K >> 3) : ((K * 3u) >> 5);
+    uint num_groups = (BITS == 4) ? (K >> 6) : (K >> (5u + dfm_qg_shift_w4(gs)));
+    bool has_bias = (BITS == 4) ? (p.has_bias != 0u) : ((p.has_bias & 1u) != 0u);
 
     float total = 0.0f;
     ulong pair_base = ulong(m) * ulong(p.K_top);
@@ -584,12 +990,18 @@ static inline void dfm_gather_qmm_combine_lanes(
 
         uint e = uint(raw_e);
         ulong e_row = ulong(e) * ulong(p.N) + ulong(r);
-        const device uint4 *w4 = reinterpret_cast<const device uint4 *>(down_w + e_row * ulong(k_words));
         const device T *s_r = down_s + e_row * ulong(num_groups);
         const device T *b_r = has_bias ? (down_b + e_row * ulong(num_groups)) : s_r;
         const device T *x_row = mid + pair * ulong(K);
 
-        float acc = dfm_moe_dot_w4g64_row<T, LANES_PER_ROW>(x_row, w4, s_r, b_r, K, has_bias, lane_in_row);
+        float acc;
+        if constexpr (BITS == 4) {
+            const device uint4 *w4 = reinterpret_cast<const device uint4 *>(down_w + e_row * ulong(k_words));
+            acc = dfm_moe_dot_w4g64_row<T, LANES_PER_ROW>(x_row, w4, s_r, b_r, K, has_bias, lane_in_row);
+        } else {
+            const device uint *w_row = down_w + e_row * ulong(k_words);
+            acc = dfm_moe_dot_w3_row<T, LANES_PER_ROW>(x_row, w_row, s_r, b_r, K, gs, has_bias, lane_in_row);
+        }
         if (lane_in_row == 0u) {
             float w = dfm_moe_read_f32(w_route, pair, p.w_dtype);
             total = fma(w, float(T(acc)), total);
@@ -597,34 +1009,12 @@ static inline void dfm_gather_qmm_combine_lanes(
     }
 
     if (lane_in_row == 0u) {
-        ulong o_idx = ulong(m) * ulong(p.N) + ulong(r);
-        bool has_res = INPLACE || (p.epilogue == 1u);
-        if (has_res) {
-            float rv = INPLACE ? float(out[o_idx]) : dfm_moe_read_f32(res, o_idx, p.res_dtype);
-            uint rg_fl = p.res_gate_flags;
-            uint rg_mode = rg_fl & 3u;
-            if (rg_mode != 0u) {
-                bool rg_bcast = ((rg_fl >> 2) & 1u) != 0u;
-                uint rg_dt = (rg_fl >> 3) & 3u;
-                bool rg_round = ((rg_fl >> 5) & 1u) != 0u;
-                ulong g_idx = rg_bcast ? ulong(m) : o_idx;
-                float gv = dfm_moe_read_f32(res_gate, g_idx, rg_dt);
-                if (rg_mode == 2u) {
-                    gv = 1.0f / (1.0f + exp(-gv));
-                    if (rg_round) gv = dfm_moe_round_dtype(gv, rg_dt);
-                }
-                rv = rv * gv;
-                if (rg_round) rv = dfm_moe_round_dtype(rv, p.res_dtype);
-            }
-            if (((rg_fl >> 6) & 1u) != 0u) total = float(T(total));
-            total += rv;
-        }
-        out[o_idx] = T(total);
+        dfm_moe_combine_epilogue<T, INPLACE>(total, res, out, res_gate, p, m, r);
     }
 }
 
-template <typename T, bool INPLACE>
-__attribute__((always_inline)) static inline void dfm_gather_qmm_w4g64_combine_impl(
+template <typename T, int BITS, bool INPLACE>
+__attribute__((always_inline)) static inline void dfm_gather_qmm_combine_impl(
     const device T *mid,
     const device uint *down_w,
     const device T *down_s,
@@ -642,16 +1032,16 @@ __attribute__((always_inline)) static inline void dfm_gather_qmm_w4g64_combine_i
 ) {
     uint num_sgs = tg_size >> 5;
     if (p.lanes_per_row == 8u) {
-        dfm_gather_qmm_combine_lanes<T, INPLACE, 8u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, num_sgs);
+        dfm_gather_qmm_combine_lanes<T, BITS, INPLACE, 8u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, num_sgs);
     } else if (p.lanes_per_row == 16u) {
-        dfm_gather_qmm_combine_lanes<T, INPLACE, 16u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, num_sgs);
+        dfm_gather_qmm_combine_lanes<T, BITS, INPLACE, 16u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, num_sgs);
     } else {
-        dfm_gather_qmm_combine_lanes<T, INPLACE, 32u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, num_sgs);
+        dfm_gather_qmm_combine_lanes<T, BITS, INPLACE, 32u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, num_sgs);
     }
 }
 
-#define DEFINE_GATHER_QMM_W4G64_COMBINE(SFX, T)                                           \
-kernel void dfm_m4_gather_qmm_w4g64_combine_##SFX(                                        \
+#define DEFINE_GATHER_QMM_COMBINE(WNAME, BITS, SFX, T)                                    \
+kernel void dfm_m4_gather_qmm_##WNAME##_combine_##SFX(                                    \
     const device T *mid [[buffer(0)]],                                                    \
     const device uint *down_w [[buffer(1)]],                                              \
     const device T *down_s [[buffer(2)]],                                                 \
@@ -667,11 +1057,11 @@ kernel void dfm_m4_gather_qmm_w4g64_combine_##SFX(                              
     uint lid [[thread_index_in_simdgroup]],                                               \
     uint2 tg_size [[threads_per_threadgroup]]                                             \
 ) {                                                                                       \
-    dfm_gather_qmm_w4g64_combine_impl<T, false>(                                          \
+    dfm_gather_qmm_combine_impl<T, BITS, false>(                                          \
         mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, tg_size.x \
     );                                                                                    \
 }                                                                                         \
-kernel void dfm_m4_gather_qmm_w4g64_combine_##SFX##_inplace(                              \
+kernel void dfm_m4_gather_qmm_##WNAME##_combine_##SFX##_inplace(                          \
     const device T *mid [[buffer(0)]],                                                    \
     const device uint *down_w [[buffer(1)]],                                              \
     const device T *down_s [[buffer(2)]],                                                 \
@@ -687,19 +1077,21 @@ kernel void dfm_m4_gather_qmm_w4g64_combine_##SFX##_inplace(                    
     uint lid [[thread_index_in_simdgroup]],                                               \
     uint2 tg_size [[threads_per_threadgroup]]                                             \
 ) {                                                                                       \
-    dfm_gather_qmm_w4g64_combine_impl<T, true>(                                           \
+    dfm_gather_qmm_combine_impl<T, BITS, true>(                                           \
         mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, tg_size.x \
     );                                                                                    \
 }
 
-DEFINE_GATHER_QMM_W4G64_COMBINE(bf16, bfloat)
-DEFINE_GATHER_QMM_W4G64_COMBINE(f16,  half)
+DEFINE_GATHER_QMM_COMBINE(w4g64, 4, bf16, bfloat)
+DEFINE_GATHER_QMM_COMBINE(w4g64, 4, f16,  half)
+DEFINE_GATHER_QMM_COMBINE(w3,    3, bf16, bfloat)
+DEFINE_GATHER_QMM_COMBINE(w3,    3, f16,  half)
 
 /* =========================================================================
  * 3b. Fused Zero-SMEM Decode: Routed Down+Combine + Shared Down (+ HC Inject)
  * ========================================================================= */
 
-template <typename T, bool INPLACE, uint LANES_PER_ROW>
+template <typename T, int BITS, bool INPLACE, uint LANES_PER_ROW>
 __attribute__((always_inline)) static inline void dfm_gather_qmm_combine_shared_lanes(
     const device T *mid,
     const device uint *down_w,
@@ -730,8 +1122,9 @@ __attribute__((always_inline)) static inline void dfm_gather_qmm_combine_shared_
     if (m >= p.M || r >= p.N) return;
 
     uint K = p.K;
-    uint k_words = K >> 3;
-    uint num_groups = K >> 6;
+    uint gs = (BITS == 4) ? 64u : dfm_decode_gsize_code((p.flags >> 5) & 3u);
+    uint k_words = (BITS == 4) ? (K >> 3) : ((K * 3u) >> 5);
+    uint num_groups = (BITS == 4) ? (K >> 6) : (K >> (5u + dfm_qg_shift_w4(gs)));
     bool has_bias = (p.flags & 1u) != 0u;
     bool sh_has_bias = (p.flags & 2u) != 0u;
     uint idx_is_s32 = (p.flags >> 2) & 1u;
@@ -755,12 +1148,18 @@ __attribute__((always_inline)) static inline void dfm_gather_qmm_combine_shared_
 
         uint e = uint(raw_e);
         ulong e_row = ulong(e) * ulong(p.N) + ulong(r);
-        const device uint4 *w4 = reinterpret_cast<const device uint4 *>(down_w + e_row * ulong(k_words));
         const device T *s_r = down_s + e_row * ulong(num_groups);
         const device T *b_r = has_bias ? (down_b + e_row * ulong(num_groups)) : s_r;
         const device T *x_row = mid + pair * ulong(K);
 
-        float acc = dfm_moe_dot_w4g64_row<T, LANES_PER_ROW>(x_row, w4, s_r, b_r, K, has_bias, lane_in_row);
+        float acc;
+        if constexpr (BITS == 4) {
+            const device uint4 *w4 = reinterpret_cast<const device uint4 *>(down_w + e_row * ulong(k_words));
+            acc = dfm_moe_dot_w4g64_row<T, LANES_PER_ROW>(x_row, w4, s_r, b_r, K, has_bias, lane_in_row);
+        } else {
+            const device uint *w_row = down_w + e_row * ulong(k_words);
+            acc = dfm_moe_dot_w3_row<T, LANES_PER_ROW>(x_row, w_row, s_r, b_r, K, gs, has_bias, lane_in_row);
+        }
         if (lane_in_row == 0u) {
             float w = dfm_moe_read_f32(w_route, pair, p.w_dtype);
             total = fma(w, float(T(acc)), total);
@@ -769,72 +1168,43 @@ __attribute__((always_inline)) static inline void dfm_gather_qmm_combine_shared_
 
     /* Shared expert down_proj using identical lane reduction order. */
     uint K_sh = p.K_sh;
-    uint sh_k_words = K_sh >> 3;
-    uint sh_num_groups = K_sh >> 6;
-    const device uint4 *sh_w4 = reinterpret_cast<const device uint4 *>(sh_w + ulong(r) * ulong(sh_k_words));
-    const device T *sh_s_r = sh_s + ulong(r) * ulong(sh_num_groups);
-    const device T *sh_b_r = sh_has_bias ? (sh_b + ulong(r) * ulong(sh_num_groups)) : sh_s_r;
     const device T *sh_x_row = sh_x + ulong(m) * ulong(K_sh);
-
-    float sh_acc = dfm_moe_dot_w4g64_row<T, LANES_PER_ROW>(sh_x_row, sh_w4, sh_s_r, sh_b_r, K_sh, sh_has_bias, lane_in_row);
-
-    float mlp_v = 0.0f;
-    if (lane_in_row == 0u) {
-        ulong o_idx = ulong(m) * ulong(p.N) + ulong(r);
-        float rv = float(T(sh_acc));
-        uint rg_fl = p.res_gate_flags;
-        uint rg_mode = rg_fl & 3u;
-        if (rg_mode != 0u) {
-            bool rg_bcast = ((rg_fl >> 2) & 1u) != 0u;
-            uint rg_dt = (rg_fl >> 3) & 3u;
-            bool rg_round = ((rg_fl >> 5) & 1u) != 0u;
-            ulong g_idx = rg_bcast ? ulong(m) : o_idx;
-            float gv = dfm_moe_read_f32(sh_gate, g_idx, rg_dt);
-            if (rg_mode == 2u) {
-                gv = 1.0f / (1.0f + exp(-gv));
-                if (rg_round) gv = dfm_moe_round_dtype(gv, rg_dt);
-            }
-            rv = rv * gv;
-            if (rg_round) rv = float(T(rv));
-        }
-        if (((rg_fl >> 6) & 1u) != 0u) total = float(T(total));
-        mlp_v = float(T(total + rv));
-        if (!has_hc) {
-            out[o_idx] = T(mlp_v);
-        }
-    }
-
-    if (has_hc) {
-        float src_v = simd_shuffle(mlp_v, row_in_sg * LANES_PER_ROW);
-        uint G = p.hc_G;
-        float s_div = (p.hc_act_mode == 1u)
-            ? (hc_round_act ? float(T(as_type<float>(p.hc_sdiv_bits))) : as_type<float>(p.hc_sdiv_bits))
-            : 1.0f;
-        float s_mul = (p.hc_act_mode == 1u)
-            ? (hc_round_act ? float(T(as_type<float>(p.hc_smul_bits))) : as_type<float>(p.hc_smul_bits))
-            : 1.0f;
-        ulong s_base = ulong(m) * ulong(p.hc_s_stride) + ulong(p.hc_s_off);
-        ulong bg_base = ulong(m) * ulong(G) * ulong(p.N) + ulong(r);
-
-        for (uint g = lane_in_row; g < G; g += LANES_PER_ROW) {
-            float gv = float(hc_scale[s_base + ulong(g)]);
-            if (p.hc_act_mode == 1u) {
-                float sc = hc_round_act ? float(T(gv / s_div)) : (gv / s_div);
-                float sg = 1.0f / (1.0f + exp(-sc));
-                if (hc_round_act) sg = float(T(sg));
-                gv = s_mul * sg;
-                if (hc_round_act) gv = float(T(gv));
-            }
-            ulong h_off = bg_base + ulong(g) * ulong(p.N);
-            float bv = INPLACE ? float(out[h_off]) : float(hc_base[h_off]);
-            float prod = hc_round_act ? float(T(src_v * gv)) : (src_v * gv);
-            out[h_off] = T(bv + prod);
+    float sh_acc;
+    if constexpr (BITS == 4) {
+        uint sh_k_words = K_sh >> 3;
+        uint sh_num_groups = K_sh >> 6;
+        const device uint4 *sh_w4 = reinterpret_cast<const device uint4 *>(sh_w + ulong(r) * ulong(sh_k_words));
+        const device T *sh_s_r = sh_s + ulong(r) * ulong(sh_num_groups);
+        const device T *sh_b_r = sh_has_bias ? (sh_b + ulong(r) * ulong(sh_num_groups)) : sh_s_r;
+        sh_acc = dfm_moe_dot_w4g64_row<T, LANES_PER_ROW>(sh_x_row, sh_w4, sh_s_r, sh_b_r, K_sh, sh_has_bias, lane_in_row);
+    } else {
+        uint sh_bits_code = (p.flags >> 7) & 3u; /* 0:3b, 1:4b, 2:6b, 3:8b */
+        uint sh_gs = dfm_decode_gsize_code((p.flags >> 9) & 3u);
+        uint sh_bits = (sh_bits_code == 0u) ? 3u : ((sh_bits_code == 1u) ? 4u : ((sh_bits_code == 2u) ? 6u : 8u));
+        uint sh_k_words = (K_sh * sh_bits) >> 5;
+        uint sh_num_groups = K_sh >> (5u + dfm_qg_shift_w4(sh_gs));
+        const device uint *sh_w_row = sh_w + ulong(r) * ulong(sh_k_words);
+        const device T *sh_s_r = sh_s + ulong(r) * ulong(sh_num_groups);
+        const device T *sh_b_r = sh_has_bias ? (sh_b + ulong(r) * ulong(sh_num_groups)) : sh_s_r;
+        if (sh_bits == 3u) {
+            sh_acc = dfm_moe_dot_w3_row<T, LANES_PER_ROW>(sh_x_row, sh_w_row, sh_s_r, sh_b_r, K_sh, sh_gs, sh_has_bias, lane_in_row);
+        } else if (sh_bits == 4u) {
+            sh_acc = dfm_moe_dot_w4_row<T, LANES_PER_ROW>(sh_x_row, sh_w_row, sh_s_r, sh_b_r, K_sh, sh_gs, sh_has_bias, lane_in_row);
+        } else if (sh_bits == 6u) {
+            sh_acc = dfm_moe_dot_w6_row<T, LANES_PER_ROW>(sh_x_row, sh_w_row, sh_s_r, sh_b_r, K_sh, sh_gs, sh_has_bias, lane_in_row);
+        } else {
+            sh_acc = dfm_moe_dot_w8_row<T, LANES_PER_ROW>(sh_x_row, sh_w_row, sh_s_r, sh_b_r, K_sh, sh_gs, sh_has_bias, lane_in_row);
         }
     }
+
+    dfm_moe_combine_shared_epilogue<T, INPLACE, LANES_PER_ROW>(
+        total, sh_acc, sh_gate, hc_base, hc_scale, out, p,
+        m, r, row_in_sg, lane_in_row, has_hc, hc_round_act
+    );
 }
 
-template <typename T, bool INPLACE>
-__attribute__((always_inline)) static inline void dfm_gather_qmm_w4g64_combine_shared_impl(
+template <typename T, int BITS, bool INPLACE>
+__attribute__((always_inline)) static inline void dfm_gather_qmm_combine_shared_impl(
     const device T *mid,
     const device uint *down_w,
     const device T *down_s,
@@ -857,19 +1227,19 @@ __attribute__((always_inline)) static inline void dfm_gather_qmm_w4g64_combine_s
 ) {
     uint num_sgs = tg_size >> 5;
     if (p.lanes_per_row == 8u) {
-        dfm_gather_qmm_combine_shared_lanes<T, INPLACE, 8u>(
+        dfm_gather_qmm_combine_shared_lanes<T, BITS, INPLACE, 8u>(
             mid, down_w, down_s, down_b, rhs_idx, w_route,
             sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,
             tgid, sid, lid, num_sgs
         );
     } else if (p.lanes_per_row == 16u) {
-        dfm_gather_qmm_combine_shared_lanes<T, INPLACE, 16u>(
+        dfm_gather_qmm_combine_shared_lanes<T, BITS, INPLACE, 16u>(
             mid, down_w, down_s, down_b, rhs_idx, w_route,
             sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,
             tgid, sid, lid, num_sgs
         );
     } else {
-        dfm_gather_qmm_combine_shared_lanes<T, INPLACE, 32u>(
+        dfm_gather_qmm_combine_shared_lanes<T, BITS, INPLACE, 32u>(
             mid, down_w, down_s, down_b, rhs_idx, w_route,
             sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,
             tgid, sid, lid, num_sgs
@@ -877,8 +1247,8 @@ __attribute__((always_inline)) static inline void dfm_gather_qmm_w4g64_combine_s
     }
 }
 
-#define DEFINE_GATHER_QMM_W4G64_COMBINE_SHARED(SFX, T)                                    \
-kernel void dfm_m4_gather_qmm_w4g64_combine_shared_##SFX(                                 \
+#define DEFINE_GATHER_QMM_COMBINE_SHARED(WNAME, BITS, SFX, T)                             \
+kernel void dfm_m4_gather_qmm_##WNAME##_combine_shared_##SFX(                             \
     const device T *mid [[buffer(0)]],                                                    \
     const device uint *down_w [[buffer(1)]],                                              \
     const device T *down_s [[buffer(2)]],                                                 \
@@ -899,13 +1269,13 @@ kernel void dfm_m4_gather_qmm_w4g64_combine_shared_##SFX(                       
     uint lid [[thread_index_in_simdgroup]],                                               \
     uint2 tg_size [[threads_per_threadgroup]]                                             \
 ) {                                                                                       \
-    dfm_gather_qmm_w4g64_combine_shared_impl<T, false>(                                   \
+    dfm_gather_qmm_combine_shared_impl<T, BITS, false>(                                   \
         mid, down_w, down_s, down_b, rhs_idx, w_route,                                    \
         sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,                       \
         tgid, sid, lid, tg_size.x                                                         \
     );                                                                                    \
 }                                                                                         \
-kernel void dfm_m4_gather_qmm_w4g64_combine_shared_##SFX##_inplace(                       \
+kernel void dfm_m4_gather_qmm_##WNAME##_combine_shared_##SFX##_inplace(                   \
     const device T *mid [[buffer(0)]],                                                    \
     const device uint *down_w [[buffer(1)]],                                              \
     const device T *down_s [[buffer(2)]],                                                 \
@@ -926,15 +1296,17 @@ kernel void dfm_m4_gather_qmm_w4g64_combine_shared_##SFX##_inplace(             
     uint lid [[thread_index_in_simdgroup]],                                               \
     uint2 tg_size [[threads_per_threadgroup]]                                             \
 ) {                                                                                       \
-    dfm_gather_qmm_w4g64_combine_shared_impl<T, true>(                                    \
+    dfm_gather_qmm_combine_shared_impl<T, BITS, true>(                                    \
         mid, down_w, down_s, down_b, rhs_idx, w_route,                                    \
         sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,                       \
         tgid, sid, lid, tg_size.x                                                         \
     );                                                                                    \
 }
 
-DEFINE_GATHER_QMM_W4G64_COMBINE_SHARED(bf16, bfloat)
-DEFINE_GATHER_QMM_W4G64_COMBINE_SHARED(f16,  half)
+DEFINE_GATHER_QMM_COMBINE_SHARED(w4g64, 4, bf16, bfloat)
+DEFINE_GATHER_QMM_COMBINE_SHARED(w4g64, 4, f16,  half)
+DEFINE_GATHER_QMM_COMBINE_SHARED(w3,    3, bf16, bfloat)
+DEFINE_GATHER_QMM_COMBINE_SHARED(w3,    3, f16,  half)
 
 /* =========================================================================
  * 4. GPU Counting Sort & Static-Upper-Bound Tile Planner (E <= 1024)
@@ -959,6 +1331,7 @@ kernel void dfm_m4_moe_route_plan(
 
     uint E = p.E;
     uint bm = p.bm;
+    uint bm_shift = (bm == 16u) ? 4u : 5u;
     uint pairs = p.pairs;
 
     /* 1. Zero histogram buckets 0..E (bucket E collects OOB expert IDs). */
@@ -984,7 +1357,7 @@ kernel void dfm_m4_moe_route_plan(
     for (uint j = 0u; j < 5u; j++) {
         uint b = b0 + j;
         uint cnt = (b <= E) ? atomic_load_explicit(&hist[b], memory_order_relaxed) : 0u;
-        uint nt = (cnt == 0u) ? 0u : uint((ulong(cnt) + ulong(bm) - 1ul) / ulong(bm));
+        uint nt = (cnt == 0u) ? 0u : uint((ulong(cnt) + ulong(bm) - 1ul) >> bm_shift);
         lc[j] = sum_c;
         lt[j] = sum_t;
         sum_c += cnt;
@@ -1046,7 +1419,7 @@ kernel void dfm_m4_moe_route_plan(
         uint cnt = end - start;
         if (cnt > 0u) {
             uint t0 = tile_prefix[b];
-            uint nt = uint((ulong(cnt) + ulong(bm) - 1ul) / ulong(bm));
+            uint nt = uint((ulong(cnt) + ulong(bm) - 1ul) >> bm_shift);
             uint exp_val = (b < E) ? b : 0xFFFFFFFFu;
             for (uint ti = 0u; ti < nt; ti++) {
                 if (t0 + ti < p.max_tiles) {
@@ -1168,7 +1541,7 @@ __attribute__((always_inline)) static vec<T, 4> dfm_moe_load_vec4(const device T
 }
 
 template <typename T>
-static inline void dfm_moe_store_vec4(device T *out, uint pair, uint oc, uint N, float4 v) {
+__attribute__((always_inline)) static inline void dfm_moe_store_vec4(device T *out, uint pair, uint oc, uint N, float4 v) {
     using Vec4 = vec<T, 4>;
     ulong o_off = ulong(pair) * ulong(N) + ulong(oc);
     if (oc + 4u <= N && ((ulong(out + o_off) & 7ul) == 0ul)) {
@@ -1626,17 +1999,7 @@ static void dfm_gather_qmm_w4g64_expert_impl(
 
     /* Sentinel OOB expert index: zero output rows for all OOB pairs in this tile. */
     if (raw_e >= p.E) {
-        uint total = count * 64u;
-        for (uint i = tid; i < total; i += 128u) {
-            uint ci = i >> 6;
-            uint col = n0 + (i & 63u);
-            if (col < p.N) {
-                uint pair = sorted_pairs[start + ci];
-                if (pair < p.pairs) {
-                    out[ulong(pair) * ulong(p.N) + ulong(col)] = T(0.0f);
-                }
-            }
-        }
+        dfm_moe_zero_oob_tile<T, 64u>(sorted_pairs, out, start, count, n0, p.N, p.pairs, tid);
         return;
     }
 
@@ -1695,25 +2058,6 @@ DEFINE_GATHER_QMM_W4G64_EXPERT(f16,  half)
  * ========================================================================= */
 
 template <typename T>
-__attribute__((always_inline)) static float dfm_moe_swiglu_scalar(
-    float gv,
-    float uv,
-    bool silu_on_up,
-    bool round_step
-) {
-    float gf = float(T(gv));
-    float uf = float(T(uv));
-    float a = silu_on_up ? uf : gf;
-    float b = silu_on_up ? gf : uf;
-    if (round_step) {
-        float sg = float(T(1.0f / (1.0f + exp(-a))));
-        float si = float(T(a * sg));
-        return si * b;
-    }
-    return (a / (1.0f + exp(-a))) * b;
-}
-
-template <typename T>
 __attribute__((always_inline)) static float4 dfm_moe_swiglu_vec4(
     float4 gv,
     float4 uv,
@@ -1764,8 +2108,30 @@ __attribute__((always_inline)) static void dfm_moe_resolve_glu_pair(
     out_ok = (m < M);
 }
 
+template <typename T>
+__attribute__((always_inline)) static inline void dfm_moe_expert_glu_emit_row(
+    float4 ag,
+    float4 au,
+    uint pair_i,
+    bool ok_i,
+    uint pairs,
+    uint r,
+    uint N,
+    bool silu_on_up,
+    bool round_step,
+    uint lid,
+    device T *out
+) {
+    float gs = simd_sum((ag.x + ag.y) + (ag.z + ag.w));
+    float us = simd_sum((au.x + au.y) + (au.z + au.w));
+    if (lid == 0u && pair_i < pairs) {
+        float act = ok_i ? dfm_moe_swiglu_scalar<T>(gs, us, silu_on_up, round_step) : 0.0f;
+        out[ulong(pair_i) * ulong(N) + ulong(r)] = T(act);
+    }
+}
+
 template <typename T, uint C, bool ALIGNED8>
-static inline void dfm_moe_expert_glu_gemv(
+__attribute__((always_inline)) static inline void dfm_moe_expert_glu_gemv(
     const device T *x,
     const device uint *gate_w,
     const device T *gate_s,
@@ -1794,16 +2160,23 @@ static inline void dfm_moe_expert_glu_gemv(
     bool silu_on_up = (p.flags & 1u) != 0u;
     bool round_step = (p.flags & 2u) != 0u;
 
-    uint pair_c[C];
-    const device T *x_c[C];
-    bool ok_c[C];
-    #pragma clang loop unroll(full)
-    for (uint ci = 0u; ci < C; ci++) {
-        uint xr;
-        dfm_moe_resolve_glu_pair(
-            sorted_pairs, pairs, p.K_top, p.M, start, count, ci, pair_c[ci], xr, ok_c[ci]
-        );
-        x_c[ci] = x + ulong(xr) * ulong(K);
+    uint pair0 = 0u, pair1 = 0u, pair2 = 0u;
+    const device T *x0 = x, *x1 = x, *x2 = x;
+    bool ok0 = false, ok1 = false, ok2 = false;
+    {
+        uint xr = 0u;
+        dfm_moe_resolve_glu_pair(sorted_pairs, pairs, p.K_top, p.M, start, count, 0u, pair0, xr, ok0);
+        x0 = x + ulong(xr) * ulong(K);
+    }
+    if constexpr (C >= 2u) {
+        uint xr = 0u;
+        dfm_moe_resolve_glu_pair(sorted_pairs, pairs, p.K_top, p.M, start, count, 1u, pair1, xr, ok1);
+        x1 = x + ulong(xr) * ulong(K);
+    }
+    if constexpr (C >= 3u) {
+        uint xr = 0u;
+        dfm_moe_resolve_glu_pair(sorted_pairs, pairs, p.K_top, p.M, start, count, 2u, pair2, xr, ok2);
+        x2 = x + ulong(xr) * ulong(K);
     }
 
     const device uint *uw_base = is_paired ? up_w : gate_w;
@@ -1828,15 +2201,13 @@ static inline void dfm_moe_expert_glu_gemv(
         const device T *su = us_base + u_row * ulong(num_groups);
         const device T *bu = has_bias ? (ub_base + u_row * ulong(num_groups)) : su;
 
-        float4 ag[C];
-        float4 au[C];
-        #pragma clang loop unroll(full)
-        for (uint ci = 0u; ci < C; ci++) {
-            ag[ci] = float4(0.0f);
-            au[ci] = float4(0.0f);
-        }
+        float4 ag0 = float4(0.0f), ag1 = float4(0.0f), ag2 = float4(0.0f);
+        float4 au0 = float4(0.0f), au1 = float4(0.0f), au2 = float4(0.0f);
 
         if constexpr (ALIGNED8) {
+            const device Vec4 *x4_0 = reinterpret_cast<const device Vec4 *>(x0);
+            const device Vec4 *x4_1 = reinterpret_cast<const device Vec4 *>(x1);
+            const device Vec4 *x4_2 = reinterpret_cast<const device Vec4 *>(x2);
             for (uint q = lid; q < k_quads; q += 32u) {
                 uint g = q >> 1;
                 float scg = float(sg[g]);
@@ -1846,6 +2217,17 @@ static inline void dfm_moe_expert_glu_gemv(
                 uint4 wdg = wg[q];
                 uint4 wdu = wu[q];
                 uint xb = q << 3;
+
+                #define DFM_EXPERT_GLU_ACC(OK, X4, AG, AU, OFF) do { \
+                    if (OK) { \
+                        float4 x0_ = float4((X4)[xb + (OFF)]); \
+                        float4 x1_ = float4((X4)[xb + (OFF) + 1u]); \
+                        (AG) = fma(x0_, wg0_, (AG)); \
+                        (AG) = fma(x1_, wg1_, (AG)); \
+                        (AU) = fma(x0_, wu0_, (AU)); \
+                        (AU) = fma(x1_, wu1_, (AU)); \
+                    } \
+                } while (0)
 
                 #define DFM_EXPERT_GLU_WORD(WG, WU, OFF) do { \
                     ushort lg_ = ushort(WG); ushort hg_ = ushort((WG) >> 16); \
@@ -1858,23 +2240,16 @@ static inline void dfm_moe_expert_glu_gemv(
                     float4 qu1_ = float4(hu_ & 0xFu, (hu_ >> 4) & 0xFu, (hu_ >> 8) & 0xFu, hu_ >> 12); \
                     float4 wu0_ = has_bias ? fma(qu0_, scu, biu) : ((qu0_ - 8.0f) * scu); \
                     float4 wu1_ = has_bias ? fma(qu1_, scu, biu) : ((qu1_ - 8.0f) * scu); \
-                    for (uint ci = 0u; ci < C; ci++) { \
-                        if (ok_c[ci]) { \
-                            const device Vec4 *x4_ = reinterpret_cast<const device Vec4 *>(x_c[ci]); \
-                            float4 x0_ = float4(x4_[xb + (OFF)]); \
-                            float4 x1_ = float4(x4_[xb + (OFF) + 1u]); \
-                            ag[ci] = fma(x0_, wg0_, ag[ci]); \
-                            ag[ci] = fma(x1_, wg1_, ag[ci]); \
-                            au[ci] = fma(x0_, wu0_, au[ci]); \
-                            au[ci] = fma(x1_, wu1_, au[ci]); \
-                        } \
-                    } \
+                    DFM_EXPERT_GLU_ACC(ok0, x4_0, ag0, au0, OFF); \
+                    if constexpr (C >= 2u) { DFM_EXPERT_GLU_ACC(ok1, x4_1, ag1, au1, OFF); } \
+                    if constexpr (C >= 3u) { DFM_EXPERT_GLU_ACC(ok2, x4_2, ag2, au2, OFF); } \
                 } while (0)
                 DFM_EXPERT_GLU_WORD(wdg.x, wdu.x, 0u);
                 DFM_EXPERT_GLU_WORD(wdg.y, wdu.y, 2u);
                 DFM_EXPERT_GLU_WORD(wdg.z, wdu.z, 4u);
                 DFM_EXPERT_GLU_WORD(wdg.w, wdu.w, 6u);
                 #undef DFM_EXPERT_GLU_WORD
+                #undef DFM_EXPERT_GLU_ACC
             }
         } else {
             for (uint q = lid; q < k_quads; q += 32u) {
@@ -1886,30 +2261,37 @@ static inline void dfm_moe_expert_glu_gemv(
                 float biu = has_bias ? float(bu[g]) : 0.0f;
                 uint4 wdg = wg[q];
                 uint4 wdu = wu[q];
-                #pragma clang loop unroll(full)
-                for (uint ci = 0u; ci < C; ci++) {
-                    if (ok_c[ci]) {
-                        ag[ci] = dfm_moe_w4_quad_scalar(wdg, scg, big, has_bias, x_c[ci], k_off, ag[ci]);
-                        au[ci] = dfm_moe_w4_quad_scalar(wdu, scu, biu, has_bias, x_c[ci], k_off, au[ci]);
+                if (ok0) {
+                    ag0 = dfm_moe_w4_quad_scalar(wdg, scg, big, has_bias, x0, k_off, ag0);
+                    au0 = dfm_moe_w4_quad_scalar(wdu, scu, biu, has_bias, x0, k_off, au0);
+                }
+                if constexpr (C >= 2u) {
+                    if (ok1) {
+                        ag1 = dfm_moe_w4_quad_scalar(wdg, scg, big, has_bias, x1, k_off, ag1);
+                        au1 = dfm_moe_w4_quad_scalar(wdu, scu, biu, has_bias, x1, k_off, au1);
+                    }
+                }
+                if constexpr (C >= 3u) {
+                    if (ok2) {
+                        ag2 = dfm_moe_w4_quad_scalar(wdg, scg, big, has_bias, x2, k_off, ag2);
+                        au2 = dfm_moe_w4_quad_scalar(wdu, scu, biu, has_bias, x2, k_off, au2);
                     }
                 }
             }
         }
 
-        #pragma clang loop unroll(full)
-        for (uint ci = 0u; ci < C; ci++) {
-            float gs = simd_sum((ag[ci].x + ag[ci].y) + (ag[ci].z + ag[ci].w));
-            float us = simd_sum((au[ci].x + au[ci].y) + (au[ci].z + au[ci].w));
-            if (lid == 0u && pair_c[ci] < pairs) {
-                float act = ok_c[ci] ? dfm_moe_swiglu_scalar<T>(gs, us, silu_on_up, round_step) : 0.0f;
-                out[ulong(pair_c[ci]) * ulong(p.N) + ulong(r)] = T(act);
-            }
+        dfm_moe_expert_glu_emit_row<T>(ag0, au0, pair0, ok0, pairs, r, p.N, silu_on_up, round_step, lid, out);
+        if constexpr (C >= 2u) {
+            dfm_moe_expert_glu_emit_row<T>(ag1, au1, pair1, ok1, pairs, r, p.N, silu_on_up, round_step, lid, out);
+        }
+        if constexpr (C >= 3u) {
+            dfm_moe_expert_glu_emit_row<T>(ag2, au2, pair2, ok2, pairs, r, p.N, silu_on_up, round_step, lid, out);
         }
     }
 }
 
 template <typename T, bool ALIGNED8>
-static inline void dfm_moe_expert_glu_nax_16x16(
+__attribute__((always_inline)) static inline void dfm_moe_expert_glu_nax_16x16(
     const device T *x,
     const device uint *gate_w,
     const device T *gate_s,
@@ -2117,7 +2499,7 @@ __attribute__((noinline)) static void dfm_moe_expert_glu_unaligned_x(
 }
 
 template <typename T>
-static void dfm_gather_qmm_w4g64_expert_glu_impl(
+__attribute__((always_inline)) static inline void dfm_gather_qmm_w4g64_expert_glu_impl(
     const device T *x,
     const device uint *gate_w,
     const device T *gate_s,
@@ -2156,17 +2538,7 @@ static void dfm_gather_qmm_w4g64_expert_glu_impl(
 
     /* Sentinel OOB expert index: zero output rows for all OOB pairs in this tile. */
     if (raw_e >= p.E) {
-        uint total = count * 32u;
-        for (uint i = tid; i < total; i += 128u) {
-            uint ci = i >> 5;
-            uint col = n0 + (i & 31u);
-            if (col < p.N) {
-                uint pair = sorted_pairs[start + ci];
-                if (pair < pairs) {
-                    out[ulong(pair) * ulong(p.N) + ulong(col)] = T(0.0f);
-                }
-            }
-        }
+        dfm_moe_zero_oob_tile<T, 32u>(sorted_pairs, out, start, count, n0, p.N, pairs, tid);
         return;
     }
 
@@ -2236,390 +2608,9 @@ DEFINE_GATHER_QMM_W4G64_EXPERT_GLU(f16,  half)
  * 7. Native W3 & W6 (g32/g64/g128, affine & symmetric) MoE Kernels
  * ========================================================================= */
 
+/* 7a. W3 Fused Zero-SMEM Decode Gate + Up + SwiGLU (g32/g64/g128) */
 template <typename T, uint LANES_PER_ROW>
-__attribute__((always_inline)) static inline float dfm_moe_dot_w3_row(
-    const device T *x_row,
-    const device uint *w_row,
-    const device T *s_r,
-    const device T *b_r,
-    uint K,
-    uint group_size,
-    bool has_bias,
-    uint lane_in_row
-) {
-    uint k_blks = K >> 5;
-    uint qg_shift = dfm_qg_shift_w4(group_size);
-    float4 acc4 = float4(0.0f);
-
-    if ((ulong(x_row) & 7ul) == 0ul) {
-        using Vec4 = vec<T, 4>;
-        const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x_row);
-        if (has_bias) {
-            for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
-                uint g = q >> qg_shift;
-                float sc = float(s_r[g]);
-                float bi = float(b_r[g]);
-                const device uint *wp = w_row + q * 3u;
-                uint v0, v1, v2, v3;
-                dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
-                uint xb = q << 3;
-                acc4 = fma(float4(x4[xb + 0u]), fma(dfm_unpack_w3_lo4(v0), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 1u]), fma(dfm_unpack_w3_hi4(v0), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 2u]), fma(dfm_unpack_w3_lo4(v1), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 3u]), fma(dfm_unpack_w3_hi4(v1), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 4u]), fma(dfm_unpack_w3_lo4(v2), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 5u]), fma(dfm_unpack_w3_hi4(v2), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 6u]), fma(dfm_unpack_w3_lo4(v3), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 7u]), fma(dfm_unpack_w3_hi4(v3), sc, bi), acc4);
-            }
-        } else {
-            for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
-                uint g = q >> qg_shift;
-                float sc = float(s_r[g]);
-                const device uint *wp = w_row + q * 3u;
-                uint v0, v1, v2, v3;
-                dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
-                uint xb = q << 3;
-                acc4 = fma(float4(x4[xb + 0u]), (dfm_unpack_w3_lo4(v0) - 4.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 1u]), (dfm_unpack_w3_hi4(v0) - 4.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 2u]), (dfm_unpack_w3_lo4(v1) - 4.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 3u]), (dfm_unpack_w3_hi4(v1) - 4.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 4u]), (dfm_unpack_w3_lo4(v2) - 4.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 5u]), (dfm_unpack_w3_hi4(v2) - 4.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 6u]), (dfm_unpack_w3_lo4(v3) - 4.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 7u]), (dfm_unpack_w3_hi4(v3) - 4.0f) * sc, acc4);
-            }
-        }
-    } else {
-        for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
-            uint k_off = q << 5;
-            uint g = q >> qg_shift;
-            float sc = float(s_r[g]);
-            float bi = has_bias ? float(b_r[g]) : 0.0f;
-            const device uint *wp = w_row + q * 3u;
-            uint v0, v1, v2, v3;
-            dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
-            float4 w0 = has_bias ? fma(dfm_unpack_w3_lo4(v0), sc, bi) : ((dfm_unpack_w3_lo4(v0) - 4.0f) * sc);
-            float4 w1 = has_bias ? fma(dfm_unpack_w3_hi4(v0), sc, bi) : ((dfm_unpack_w3_hi4(v0) - 4.0f) * sc);
-            float4 w2 = has_bias ? fma(dfm_unpack_w3_lo4(v1), sc, bi) : ((dfm_unpack_w3_lo4(v1) - 4.0f) * sc);
-            float4 w3 = has_bias ? fma(dfm_unpack_w3_hi4(v1), sc, bi) : ((dfm_unpack_w3_hi4(v1) - 4.0f) * sc);
-            float4 w4 = has_bias ? fma(dfm_unpack_w3_lo4(v2), sc, bi) : ((dfm_unpack_w3_lo4(v2) - 4.0f) * sc);
-            float4 w5 = has_bias ? fma(dfm_unpack_w3_hi4(v2), sc, bi) : ((dfm_unpack_w3_hi4(v2) - 4.0f) * sc);
-            float4 w6 = has_bias ? fma(dfm_unpack_w3_lo4(v3), sc, bi) : ((dfm_unpack_w3_lo4(v3) - 4.0f) * sc);
-            float4 w7 = has_bias ? fma(dfm_unpack_w3_hi4(v3), sc, bi) : ((dfm_unpack_w3_hi4(v3) - 4.0f) * sc);
-            acc4 = fma(float4(x_row[k_off + 0u],  x_row[k_off + 1u],  x_row[k_off + 2u],  x_row[k_off + 3u]),  w0, acc4);
-            acc4 = fma(float4(x_row[k_off + 4u],  x_row[k_off + 5u],  x_row[k_off + 6u],  x_row[k_off + 7u]),  w1, acc4);
-            acc4 = fma(float4(x_row[k_off + 8u],  x_row[k_off + 9u],  x_row[k_off + 10u], x_row[k_off + 11u]), w2, acc4);
-            acc4 = fma(float4(x_row[k_off + 12u], x_row[k_off + 13u], x_row[k_off + 14u], x_row[k_off + 15u]), w3, acc4);
-            acc4 = fma(float4(x_row[k_off + 16u], x_row[k_off + 17u], x_row[k_off + 18u], x_row[k_off + 19u]), w4, acc4);
-            acc4 = fma(float4(x_row[k_off + 20u], x_row[k_off + 21u], x_row[k_off + 22u], x_row[k_off + 23u]), w5, acc4);
-            acc4 = fma(float4(x_row[k_off + 24u], x_row[k_off + 25u], x_row[k_off + 26u], x_row[k_off + 27u]), w6, acc4);
-            acc4 = fma(float4(x_row[k_off + 28u], x_row[k_off + 29u], x_row[k_off + 30u], x_row[k_off + 31u]), w7, acc4);
-        }
-    }
-
-    float acc = (acc4.x + acc4.y) + (acc4.z + acc4.w);
-    acc += simd_shuffle_xor(acc, 1);
-    acc += simd_shuffle_xor(acc, 2);
-    acc += simd_shuffle_xor(acc, 4);
-    if constexpr (LANES_PER_ROW >= 16u) acc += simd_shuffle_xor(acc, 8);
-    if constexpr (LANES_PER_ROW >= 32u) acc += simd_shuffle_xor(acc, 16);
-    return acc;
-}
-
-template <typename T, uint LANES_PER_ROW>
-__attribute__((always_inline)) static inline float dfm_moe_dot_w6_row(
-    const device T *x_row,
-    const device uint *w_row,
-    const device T *s_r,
-    const device T *b_r,
-    uint K,
-    uint group_size,
-    bool has_bias,
-    uint lane_in_row
-) {
-    uint k_blks = K >> 5;
-    uint qg_shift = dfm_qg_shift_w4(group_size);
-    float4 acc4 = float4(0.0f);
-
-    if ((ulong(x_row) & 7ul) == 0ul) {
-        using Vec4 = vec<T, 4>;
-        const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x_row);
-        if (has_bias) {
-            for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
-                uint g = q >> qg_shift;
-                float sc = float(s_r[g]);
-                float bi = float(b_r[g]);
-                const device uint *wp = w_row + q * 6u;
-                uint v0, v1, v2, v3, v4, v5, v6, v7;
-                dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
-                dfm_split_3words_to_4x24(wp[3], wp[4], wp[5], v4, v5, v6, v7);
-                uint xb = q << 3;
-                acc4 = fma(float4(x4[xb + 0u]), fma(dfm_unpack_w6_4(v0), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 1u]), fma(dfm_unpack_w6_4(v1), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 2u]), fma(dfm_unpack_w6_4(v2), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 3u]), fma(dfm_unpack_w6_4(v3), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 4u]), fma(dfm_unpack_w6_4(v4), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 5u]), fma(dfm_unpack_w6_4(v5), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 6u]), fma(dfm_unpack_w6_4(v6), sc, bi), acc4);
-                acc4 = fma(float4(x4[xb + 7u]), fma(dfm_unpack_w6_4(v7), sc, bi), acc4);
-            }
-        } else {
-            for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
-                uint g = q >> qg_shift;
-                float sc = float(s_r[g]);
-                const device uint *wp = w_row + q * 6u;
-                uint v0, v1, v2, v3, v4, v5, v6, v7;
-                dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
-                dfm_split_3words_to_4x24(wp[3], wp[4], wp[5], v4, v5, v6, v7);
-                uint xb = q << 3;
-                acc4 = fma(float4(x4[xb + 0u]), (dfm_unpack_w6_4(v0) - 32.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 1u]), (dfm_unpack_w6_4(v1) - 32.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 2u]), (dfm_unpack_w6_4(v2) - 32.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 3u]), (dfm_unpack_w6_4(v3) - 32.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 4u]), (dfm_unpack_w6_4(v4) - 32.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 5u]), (dfm_unpack_w6_4(v5) - 32.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 6u]), (dfm_unpack_w6_4(v6) - 32.0f) * sc, acc4);
-                acc4 = fma(float4(x4[xb + 7u]), (dfm_unpack_w6_4(v7) - 32.0f) * sc, acc4);
-            }
-        }
-    } else {
-        for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
-            uint k_off = q << 5;
-            uint g = q >> qg_shift;
-            float sc = float(s_r[g]);
-            float bi = has_bias ? float(b_r[g]) : 0.0f;
-            const device uint *wp = w_row + q * 6u;
-            uint v0, v1, v2, v3, v4, v5, v6, v7;
-            dfm_split_3words_to_4x24(wp[0], wp[1], wp[2], v0, v1, v2, v3);
-            dfm_split_3words_to_4x24(wp[3], wp[4], wp[5], v4, v5, v6, v7);
-            float4 w0 = has_bias ? fma(dfm_unpack_w6_4(v0), sc, bi) : ((dfm_unpack_w6_4(v0) - 32.0f) * sc);
-            float4 w1 = has_bias ? fma(dfm_unpack_w6_4(v1), sc, bi) : ((dfm_unpack_w6_4(v1) - 32.0f) * sc);
-            float4 w2 = has_bias ? fma(dfm_unpack_w6_4(v2), sc, bi) : ((dfm_unpack_w6_4(v2) - 32.0f) * sc);
-            float4 w3 = has_bias ? fma(dfm_unpack_w6_4(v3), sc, bi) : ((dfm_unpack_w6_4(v3) - 32.0f) * sc);
-            float4 w4 = has_bias ? fma(dfm_unpack_w6_4(v4), sc, bi) : ((dfm_unpack_w6_4(v4) - 32.0f) * sc);
-            float4 w5 = has_bias ? fma(dfm_unpack_w6_4(v5), sc, bi) : ((dfm_unpack_w6_4(v5) - 32.0f) * sc);
-            float4 w6 = has_bias ? fma(dfm_unpack_w6_4(v6), sc, bi) : ((dfm_unpack_w6_4(v6) - 32.0f) * sc);
-            float4 w7 = has_bias ? fma(dfm_unpack_w6_4(v7), sc, bi) : ((dfm_unpack_w6_4(v7) - 32.0f) * sc);
-            acc4 = fma(float4(x_row[k_off + 0u],  x_row[k_off + 1u],  x_row[k_off + 2u],  x_row[k_off + 3u]),  w0, acc4);
-            acc4 = fma(float4(x_row[k_off + 4u],  x_row[k_off + 5u],  x_row[k_off + 6u],  x_row[k_off + 7u]),  w1, acc4);
-            acc4 = fma(float4(x_row[k_off + 8u],  x_row[k_off + 9u],  x_row[k_off + 10u], x_row[k_off + 11u]), w2, acc4);
-            acc4 = fma(float4(x_row[k_off + 12u], x_row[k_off + 13u], x_row[k_off + 14u], x_row[k_off + 15u]), w3, acc4);
-            acc4 = fma(float4(x_row[k_off + 16u], x_row[k_off + 17u], x_row[k_off + 18u], x_row[k_off + 19u]), w4, acc4);
-            acc4 = fma(float4(x_row[k_off + 20u], x_row[k_off + 21u], x_row[k_off + 22u], x_row[k_off + 23u]), w5, acc4);
-            acc4 = fma(float4(x_row[k_off + 24u], x_row[k_off + 25u], x_row[k_off + 26u], x_row[k_off + 27u]), w6, acc4);
-            acc4 = fma(float4(x_row[k_off + 28u], x_row[k_off + 29u], x_row[k_off + 30u], x_row[k_off + 31u]), w7, acc4);
-        }
-    }
-
-    float acc = (acc4.x + acc4.y) + (acc4.z + acc4.w);
-    acc += simd_shuffle_xor(acc, 1);
-    acc += simd_shuffle_xor(acc, 2);
-    acc += simd_shuffle_xor(acc, 4);
-    if constexpr (LANES_PER_ROW >= 16u) acc += simd_shuffle_xor(acc, 8);
-    if constexpr (LANES_PER_ROW >= 32u) acc += simd_shuffle_xor(acc, 16);
-    return acc;
-}
-
-template <typename T, uint LANES_PER_ROW>
-__attribute__((always_inline)) static inline float dfm_moe_dot_w4_row(
-    const device T *x_row,
-    const device uint *w_row,
-    const device T *s_r,
-    const device T *b_r,
-    uint K,
-    uint group_size,
-    bool has_bias,
-    uint lane_in_row
-) {
-    uint k_blks = K >> 5;
-    uint qg_shift = dfm_qg_shift_w4(group_size);
-    float4 acc4 = float4(0.0f);
-    for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
-        uint g = q >> qg_shift;
-        float sc = float(s_r[g]);
-        float bi = has_bias ? float(b_r[g]) : 0.0f;
-        const device uint *wp = w_row + (q << 2);
-        uint4 wd = uint4(wp[0], wp[1], wp[2], wp[3]);
-        if ((ulong(x_row) & 7ul) == 0ul) {
-            using Vec4 = vec<T, 4>;
-            const device Vec4 *x4 = reinterpret_cast<const device Vec4 *>(x_row);
-            acc4 = has_bias
-                ? dfm_moe_w4_quad_aff(wd, sc, bi, x4, q << 3, acc4)
-                : dfm_moe_w4_quad_sym(wd, sc, x4, q << 3, acc4);
-        } else {
-            acc4 = dfm_moe_w4_quad_scalar(wd, sc, bi, has_bias, x_row, q << 5, acc4);
-        }
-    }
-    float acc = (acc4.x + acc4.y) + (acc4.z + acc4.w);
-    acc += simd_shuffle_xor(acc, 1);
-    acc += simd_shuffle_xor(acc, 2);
-    acc += simd_shuffle_xor(acc, 4);
-    if constexpr (LANES_PER_ROW >= 16u) acc += simd_shuffle_xor(acc, 8);
-    if constexpr (LANES_PER_ROW >= 32u) acc += simd_shuffle_xor(acc, 16);
-    return acc;
-}
-
-template <typename T, uint LANES_PER_ROW>
-__attribute__((always_inline)) static inline float dfm_moe_dot_w8_row(
-    const device T *x_row,
-    const device uint *w_row,
-    const device T *s_r,
-    const device T *b_r,
-    uint K,
-    uint group_size,
-    bool has_bias,
-    uint lane_in_row
-) {
-    uint k_blks = K >> 5;
-    uint qg_shift = dfm_qg_shift_w4(group_size);
-    float sub_bias = has_bias ? 0.0f : 128.0f;
-    float4 acc4 = float4(0.0f);
-    for (uint q = lane_in_row; q < k_blks; q += LANES_PER_ROW) {
-        uint g = q >> qg_shift;
-        float sc = float(s_r[g]);
-        float bi = has_bias ? float(b_r[g]) : 0.0f;
-        const device uint *wp = w_row + (q << 3);
-        uint k_off = q << 5;
-        for (uint wi = 0u; wi < 8u; wi++) {
-            float4 qv = dfm_unpack_w8_4(wp[wi], sub_bias);
-            float4 wv = has_bias ? fma(qv, sc, bi) : (qv * sc);
-            uint ko = k_off + wi * 4u;
-            acc4 = fma(float4(x_row[ko + 0u], x_row[ko + 1u], x_row[ko + 2u], x_row[ko + 3u]), wv, acc4);
-        }
-    }
-    float acc = (acc4.x + acc4.y) + (acc4.z + acc4.w);
-    acc += simd_shuffle_xor(acc, 1);
-    acc += simd_shuffle_xor(acc, 2);
-    acc += simd_shuffle_xor(acc, 4);
-    if constexpr (LANES_PER_ROW >= 16u) acc += simd_shuffle_xor(acc, 8);
-    if constexpr (LANES_PER_ROW >= 32u) acc += simd_shuffle_xor(acc, 16);
-    return acc;
-}
-
-/* 7a. W3 / W6 Single Gather Decode (g32/g64/g128, affine & symmetric) */
-template <typename T, int BITS, uint LANES_PER_ROW>
-static inline void dfm_gather_qmm_w36_dec_lanes(
-    const device T *x,
-    const device uint *w_packed,
-    const device T *scales,
-    const device T *biases,
-    const device uchar *rhs_idx,
-    const device uchar *lhs_idx,
-    device T *out,
-    constant GatherQmmDecParams &p,
-    uint2 tgid,
-    uint sid,
-    uint lid,
-    uint num_sgs
-) {
-    constexpr uint ROWS_PER_SG = 32u / LANES_PER_ROW;
-    uint rows_per_tg = num_sgs * ROWS_PER_SG;
-    uint row_in_sg = lid / LANES_PER_ROW;
-    uint lane_in_row = lid & (LANES_PER_ROW - 1u);
-    uint r = tgid.x * rows_per_tg + sid * ROWS_PER_SG + row_in_sg;
-    uint pair = tgid.y;
-    if (pair >= p.pairs || r >= p.N) return;
-
-    long raw_e = dfm_moe_read_idx(rhs_idx, ulong(pair), p.rhs_idx_is_s32);
-    bool e_ok = (raw_e >= 0L) && (ulong(raw_e) < ulong(p.E));
-
-    long raw_x = 0L;
-    if (p.x_mode == 0u) {
-        raw_x = long(pair / p.t_dim);
-    } else if (p.x_mode == 1u) {
-        raw_x = long(pair);
-    } else {
-        raw_x = dfm_moe_read_idx(lhs_idx, ulong(pair), p.lhs_idx_is_s32);
-    }
-    bool x_ok = (raw_x >= 0L) && (ulong(raw_x) < ulong(p.m_lhs));
-
-    if (!e_ok || !x_ok) {
-        if (lane_in_row == 0u) {
-            out[ulong(pair) * ulong(p.N) + ulong(r)] = T(0.0f);
-        }
-        return;
-    }
-
-    uint e = uint(raw_e);
-    uint x_r = uint(raw_x);
-    uint K = p.K;
-    uint gs = p.pad0;
-    uint gs_shift = (gs == 32u) ? 5u : ((gs == 64u) ? 6u : 7u);
-    uint k_words = (K * uint(BITS)) >> 5;
-    uint num_groups = K >> gs_shift;
-    bool has_bias = (p.has_bias != 0u);
-
-    ulong e_row = ulong(e) * ulong(p.N) + ulong(r);
-    const device uint *w_row = w_packed + e_row * ulong(k_words);
-    const device T *s_r = scales + e_row * ulong(num_groups);
-    const device T *b_r = has_bias ? (biases + e_row * ulong(num_groups)) : s_r;
-    const device T *x_row = x + ulong(x_r) * ulong(K);
-
-    float acc;
-    if constexpr (BITS == 3) {
-        acc = dfm_moe_dot_w3_row<T, LANES_PER_ROW>(x_row, w_row, s_r, b_r, K, gs, has_bias, lane_in_row);
-    } else {
-        acc = dfm_moe_dot_w6_row<T, LANES_PER_ROW>(x_row, w_row, s_r, b_r, K, gs, has_bias, lane_in_row);
-    }
-    if (lane_in_row == 0u) {
-        out[ulong(pair) * ulong(p.N) + ulong(r)] = T(acc);
-    }
-}
-
-template <typename T, int BITS>
-__attribute__((always_inline)) static inline void dfm_gather_qmm_w36_dec_impl(
-    const device T *x,
-    const device uint *w_packed,
-    const device T *scales,
-    const device T *biases,
-    const device uchar *rhs_idx,
-    const device uchar *lhs_idx,
-    device T *out,
-    constant GatherQmmDecParams &p,
-    uint2 tgid,
-    uint sid,
-    uint lid,
-    uint tg_size
-) {
-    uint num_sgs = tg_size >> 5;
-    if (p.lanes_per_row == 8u) {
-        dfm_gather_qmm_w36_dec_lanes<T, BITS, 8u>(x, w_packed, scales, biases, rhs_idx, lhs_idx, out, p, tgid, sid, lid, num_sgs);
-    } else if (p.lanes_per_row == 16u) {
-        dfm_gather_qmm_w36_dec_lanes<T, BITS, 16u>(x, w_packed, scales, biases, rhs_idx, lhs_idx, out, p, tgid, sid, lid, num_sgs);
-    } else {
-        dfm_gather_qmm_w36_dec_lanes<T, BITS, 32u>(x, w_packed, scales, biases, rhs_idx, lhs_idx, out, p, tgid, sid, lid, num_sgs);
-    }
-}
-
-#define DEFINE_GATHER_QMM_W36_DEC(WNAME, BITS, SFX, T)                                    \
-kernel void dfm_m4_gather_qmm_##WNAME##_dec_##SFX(                                        \
-    const device T *x [[buffer(0)]],                                                      \
-    const device uint *w [[buffer(1)]],                                                   \
-    const device T *s [[buffer(2)]],                                                      \
-    const device T *b [[buffer(3)]],                                                      \
-    const device uchar *rhs_idx [[buffer(4)]],                                            \
-    const device uchar *lhs_idx [[buffer(5)]],                                            \
-    device T *out [[buffer(6)]],                                                          \
-    constant GatherQmmDecParams &p [[buffer(7)]],                                         \
-    uint2 tgid [[threadgroup_position_in_grid]],                                          \
-    uint sid [[simdgroup_index_in_threadgroup]],                                          \
-    uint lid [[thread_index_in_simdgroup]],                                               \
-    uint2 tg_size [[threads_per_threadgroup]]                                             \
-) {                                                                                       \
-    dfm_gather_qmm_w36_dec_impl<T, BITS>(                                                 \
-        x, w, s, b, rhs_idx, lhs_idx, out, p, tgid, sid, lid, tg_size.x                   \
-    );                                                                                    \
-}
-
-DEFINE_GATHER_QMM_W36_DEC(w3, 3, bf16, bfloat)
-DEFINE_GATHER_QMM_W36_DEC(w3, 3, f16,  half)
-DEFINE_GATHER_QMM_W36_DEC(w6, 6, bf16, bfloat)
-DEFINE_GATHER_QMM_W36_DEC(w6, 6, f16,  half)
-
-/* 7b. W3 Fused Zero-SMEM Decode Gate + Up + SwiGLU (g32/g64/g128) */
-template <typename T, uint LANES_PER_ROW>
-static inline void dfm_gather_qmm_w3_glu_lanes(
+__attribute__((always_inline)) static inline void dfm_gather_qmm_w3_glu_lanes(
     const device T *x,
     const device uint *gate_w,
     const device T *gate_s,
@@ -2659,11 +2650,10 @@ static inline void dfm_gather_qmm_w3_glu_lanes(
     uint gs = p.pad0;
     uint k_words = (K * 3u) >> 5;
     uint k_blks = K >> 5;
-    uint num_groups = K / gs;
     uint qg_shift = dfm_qg_shift_w4(gs);
+    uint num_groups = K >> (5u + qg_shift);
     bool has_bias = (p.has_bias != 0u);
     bool is_paired = (p.is_paired != 0u);
-    bool silu_on_up = (p.flags & 1u) != 0u;
 
     ulong g_row = ulong(e) * ulong(p.w_rows) + ulong(p.gate_off + r);
     ulong u_row = is_paired
@@ -2722,52 +2712,15 @@ static inline void dfm_gather_qmm_w3_glu_lanes(
         float gs_acc = dfm_moe_dot_w3_row<T, LANES_PER_ROW>(x_row, wg, sg, bg, K, gs, has_bias, lane_in_row);
         float us_acc = dfm_moe_dot_w3_row<T, LANES_PER_ROW>(x_row, wu, su, bu, K, gs, has_bias, lane_in_row);
         if (lane_in_row == 0u) {
-            float gf = float(T(gs_acc));
-            float uf = float(T(us_acc));
+            bool silu_on_up = (p.flags & 1u) != 0u;
             bool round_step = (p.flags & 2u) != 0u;
-            float a = silu_on_up ? uf : gf;
-            float b = silu_on_up ? gf : uf;
-            float act = round_step
-                ? (float(T(a * float(T(1.0f / (1.0f + exp(-a)))))) * b)
-                : ((a / (1.0f + exp(-a))) * b);
+            float act = dfm_moe_swiglu_scalar<T>(gs_acc, us_acc, silu_on_up, round_step);
             out[ulong(pair) * ulong(p.N) + ulong(r)] = T(act);
         }
         return;
     }
 
-    float gsum = (acc_g.x + acc_g.y) + (acc_g.z + acc_g.w);
-    float usum = (acc_u.x + acc_u.y) + (acc_u.z + acc_u.w);
-    gsum += simd_shuffle_xor(gsum, 1);
-    usum += simd_shuffle_xor(usum, 1);
-    gsum += simd_shuffle_xor(gsum, 2);
-    usum += simd_shuffle_xor(usum, 2);
-    gsum += simd_shuffle_xor(gsum, 4);
-    usum += simd_shuffle_xor(usum, 4);
-    if constexpr (LANES_PER_ROW >= 16u) {
-        gsum += simd_shuffle_xor(gsum, 8);
-        usum += simd_shuffle_xor(usum, 8);
-    }
-    if constexpr (LANES_PER_ROW >= 32u) {
-        gsum += simd_shuffle_xor(gsum, 16);
-        usum += simd_shuffle_xor(usum, 16);
-    }
-
-    if (lane_in_row == 0u) {
-        float gf = float(T(gsum));
-        float uf = float(T(usum));
-        bool round_step = (p.flags & 2u) != 0u;
-        float a = silu_on_up ? uf : gf;
-        float b = silu_on_up ? gf : uf;
-        float act;
-        if (round_step) {
-            float s_v = float(T(1.0f / (1.0f + exp(-a))));
-            float si = float(T(a * s_v));
-            act = si * b;
-        } else {
-            act = (a / (1.0f + exp(-a))) * b;
-        }
-        out[ulong(pair) * ulong(p.N) + ulong(r)] = T(act);
-    }
+    dfm_moe_glu_reduce_and_store<T, LANES_PER_ROW>(acc_g, acc_u, out, pair, r, p.N, p.flags, lane_in_row);
 }
 
 template <typename T>
@@ -2822,417 +2775,7 @@ kernel void dfm_m4_gather_qmm_w3_glu_##SFX(                                     
 DEFINE_GATHER_QMM_W3_GLU(bf16, bfloat)
 DEFINE_GATHER_QMM_W3_GLU(f16,  half)
 
-/* 7c. W3 Fused Zero-SMEM Decode Down + Weighted Combine (+ Optional Residual) */
-template <typename T, bool INPLACE, uint LANES_PER_ROW>
-static inline void dfm_gather_qmm_w3_combine_lanes(
-    const device T *mid,
-    const device uint *down_w,
-    const device T *down_s,
-    const device T *down_b,
-    const device uchar *rhs_idx,
-    const device uchar *w_route,
-    const device uchar *res,
-    device T *out,
-    const device uchar *res_gate,
-    constant GatherQmmCombineParams &p,
-    uint2 tgid,
-    uint sid,
-    uint lid,
-    uint num_sgs
-) {
-    constexpr uint ROWS_PER_SG = 32u / LANES_PER_ROW;
-    uint rows_per_tg = num_sgs * ROWS_PER_SG;
-    uint row_in_sg = lid / LANES_PER_ROW;
-    uint lane_in_row = lid & (LANES_PER_ROW - 1u);
-    uint r = tgid.x * rows_per_tg + sid * ROWS_PER_SG + row_in_sg;
-    uint m = tgid.y;
-    if (m >= p.M || r >= p.N) return;
-
-    uint K = p.K;
-    uint gs = dfm_decode_gsize_code((p.has_bias >> 1) & 3u);
-    uint k_words = (K * 3u) >> 5;
-    uint num_groups = K / gs;
-    bool has_bias = (p.has_bias & 1u) != 0u;
-
-    float total = 0.0f;
-    ulong pair_base = ulong(m) * ulong(p.K_top);
-
-    for (uint k_i = 0u; k_i < p.K_top; k_i++) {
-        ulong pair = pair_base + ulong(k_i);
-        long raw_e = dfm_moe_read_idx(rhs_idx, pair, p.idx_is_s32);
-        bool ok = (raw_e >= 0L) && (ulong(raw_e) < ulong(p.E));
-        if (!ok) {
-            if (lane_in_row == 0u) {
-                float w = dfm_moe_read_f32(w_route, pair, p.w_dtype);
-                total = fma(w, 0.0f, total);
-            }
-            continue;
-        }
-
-        uint e = uint(raw_e);
-        ulong e_row = ulong(e) * ulong(p.N) + ulong(r);
-        const device uint *w_row = down_w + e_row * ulong(k_words);
-        const device T *s_r = down_s + e_row * ulong(num_groups);
-        const device T *b_r = has_bias ? (down_b + e_row * ulong(num_groups)) : s_r;
-        const device T *x_row = mid + pair * ulong(K);
-
-        float acc = dfm_moe_dot_w3_row<T, LANES_PER_ROW>(x_row, w_row, s_r, b_r, K, gs, has_bias, lane_in_row);
-        if (lane_in_row == 0u) {
-            float w = dfm_moe_read_f32(w_route, pair, p.w_dtype);
-            total = fma(w, float(T(acc)), total);
-        }
-    }
-
-    if (lane_in_row == 0u) {
-        ulong o_idx = ulong(m) * ulong(p.N) + ulong(r);
-        bool has_res = INPLACE || (p.epilogue == 1u);
-        if (has_res) {
-            float rv = INPLACE ? float(out[o_idx]) : dfm_moe_read_f32(res, o_idx, p.res_dtype);
-            uint rg_fl = p.res_gate_flags;
-            uint rg_mode = rg_fl & 3u;
-            if (rg_mode != 0u) {
-                bool rg_bcast = ((rg_fl >> 2) & 1u) != 0u;
-                uint rg_dt = (rg_fl >> 3) & 3u;
-                bool rg_round = ((rg_fl >> 5) & 1u) != 0u;
-                ulong g_idx = rg_bcast ? ulong(m) : o_idx;
-                float gv = dfm_moe_read_f32(res_gate, g_idx, rg_dt);
-                if (rg_mode == 2u) {
-                    gv = 1.0f / (1.0f + exp(-gv));
-                    if (rg_round) gv = dfm_moe_round_dtype(gv, rg_dt);
-                }
-                rv = rv * gv;
-                if (rg_round) rv = dfm_moe_round_dtype(rv, p.res_dtype);
-            }
-            if (((rg_fl >> 6) & 1u) != 0u) total = float(T(total));
-            total += rv;
-        }
-        out[o_idx] = T(total);
-    }
-}
-
-template <typename T, bool INPLACE>
-__attribute__((always_inline)) static inline void dfm_gather_qmm_w3_combine_impl(
-    const device T *mid,
-    const device uint *down_w,
-    const device T *down_s,
-    const device T *down_b,
-    const device uchar *rhs_idx,
-    const device uchar *w_route,
-    const device uchar *res,
-    device T *out,
-    const device uchar *res_gate,
-    constant GatherQmmCombineParams &p,
-    uint2 tgid,
-    uint sid,
-    uint lid,
-    uint tg_size
-) {
-    uint num_sgs = tg_size >> 5;
-    if (p.lanes_per_row == 8u) {
-        dfm_gather_qmm_w3_combine_lanes<T, INPLACE, 8u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, num_sgs);
-    } else if (p.lanes_per_row == 16u) {
-        dfm_gather_qmm_w3_combine_lanes<T, INPLACE, 16u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, num_sgs);
-    } else {
-        dfm_gather_qmm_w3_combine_lanes<T, INPLACE, 32u>(mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, num_sgs);
-    }
-}
-
-#define DEFINE_GATHER_QMM_W3_COMBINE(SFX, T)                                              \
-kernel void dfm_m4_gather_qmm_w3_combine_##SFX(                                           \
-    const device T *mid [[buffer(0)]],                                                    \
-    const device uint *down_w [[buffer(1)]],                                              \
-    const device T *down_s [[buffer(2)]],                                                 \
-    const device T *down_b [[buffer(3)]],                                                 \
-    const device uchar *rhs_idx [[buffer(4)]],                                            \
-    const device uchar *w_route [[buffer(5)]],                                            \
-    const device uchar *res [[buffer(6)]],                                                \
-    device T *out [[buffer(7)]],                                                          \
-    const device uchar *res_gate [[buffer(8)]],                                           \
-    constant GatherQmmCombineParams &p [[buffer(9)]],                                     \
-    uint2 tgid [[threadgroup_position_in_grid]],                                          \
-    uint sid [[simdgroup_index_in_threadgroup]],                                          \
-    uint lid [[thread_index_in_simdgroup]],                                               \
-    uint2 tg_size [[threads_per_threadgroup]]                                             \
-) {                                                                                       \
-    dfm_gather_qmm_w3_combine_impl<T, false>(                                             \
-        mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, tg_size.x \
-    );                                                                                    \
-}                                                                                         \
-kernel void dfm_m4_gather_qmm_w3_combine_##SFX##_inplace(                                 \
-    const device T *mid [[buffer(0)]],                                                    \
-    const device uint *down_w [[buffer(1)]],                                              \
-    const device T *down_s [[buffer(2)]],                                                 \
-    const device T *down_b [[buffer(3)]],                                                 \
-    const device uchar *rhs_idx [[buffer(4)]],                                            \
-    const device uchar *w_route [[buffer(5)]],                                            \
-    const device uchar *res [[buffer(6)]],                                                \
-    device T *out [[buffer(7)]],                                                          \
-    const device uchar *res_gate [[buffer(8)]],                                           \
-    constant GatherQmmCombineParams &p [[buffer(9)]],                                     \
-    uint2 tgid [[threadgroup_position_in_grid]],                                          \
-    uint sid [[simdgroup_index_in_threadgroup]],                                          \
-    uint lid [[thread_index_in_simdgroup]],                                               \
-    uint2 tg_size [[threads_per_threadgroup]]                                             \
-) {                                                                                       \
-    dfm_gather_qmm_w3_combine_impl<T, true>(                                              \
-        mid, down_w, down_s, down_b, rhs_idx, w_route, res, out, res_gate, p, tgid, sid, lid, tg_size.x \
-    );                                                                                    \
-}
-
-DEFINE_GATHER_QMM_W3_COMBINE(bf16, bfloat)
-DEFINE_GATHER_QMM_W3_COMBINE(f16,  half)
-
-/* 7d. W3 Fused Zero-SMEM Decode: Routed W3 Down+Combine + Shared Down (W3/W4/W6/W8) (+ HC Inject) */
-template <typename T, bool INPLACE, uint LANES_PER_ROW>
-__attribute__((always_inline)) static inline void dfm_gather_qmm_w3_combine_shared_lanes(
-    const device T *mid,
-    const device uint *down_w,
-    const device T *down_s,
-    const device T *down_b,
-    const device uchar *rhs_idx,
-    const device uchar *w_route,
-    const device T *sh_x,
-    const device uint *sh_w,
-    const device T *sh_s,
-    const device T *sh_b,
-    const device uchar *sh_gate,
-    const device T *hc_base,
-    const device T *hc_scale,
-    device T *out,
-    constant GatherQmmCombineSharedParams &p,
-    uint2 tgid,
-    uint sid,
-    uint lid,
-    uint num_sgs
-) {
-    constexpr uint ROWS_PER_SG = 32u / LANES_PER_ROW;
-    uint rows_per_tg = num_sgs * ROWS_PER_SG;
-    uint row_in_sg = lid / LANES_PER_ROW;
-    uint lane_in_row = lid & (LANES_PER_ROW - 1u);
-    uint r = tgid.x * rows_per_tg + sid * ROWS_PER_SG + row_in_sg;
-    uint m = tgid.y;
-    if (m >= p.M || r >= p.N) return;
-
-    uint K = p.K;
-    uint gs = dfm_decode_gsize_code((p.flags >> 5) & 3u);
-    uint sh_bits_code = (p.flags >> 7) & 3u; /* 0:3b, 1:4b, 2:6b, 3:8b */
-    uint sh_gs = dfm_decode_gsize_code((p.flags >> 9) & 3u);
-    uint k_words = (K * 3u) >> 5;
-    uint num_groups = K / gs;
-    bool has_bias = (p.flags & 1u) != 0u;
-    bool sh_has_bias = (p.flags & 2u) != 0u;
-    uint idx_is_s32 = (p.flags >> 2) & 1u;
-    bool has_hc = INPLACE || ((p.flags & 8u) != 0u);
-    bool hc_round_act = (p.flags & 16u) != 0u;
-
-    float total = 0.0f;
-    ulong pair_base = ulong(m) * ulong(p.K_top);
-
-    for (uint k_i = 0u; k_i < p.K_top; k_i++) {
-        ulong pair = pair_base + ulong(k_i);
-        long raw_e = dfm_moe_read_idx(rhs_idx, pair, idx_is_s32);
-        bool ok = (raw_e >= 0L) && (ulong(raw_e) < ulong(p.E));
-        if (!ok) {
-            if (lane_in_row == 0u) {
-                float w = dfm_moe_read_f32(w_route, pair, p.w_dtype);
-                total = fma(w, 0.0f, total);
-            }
-            continue;
-        }
-
-        uint e = uint(raw_e);
-        ulong e_row = ulong(e) * ulong(p.N) + ulong(r);
-        const device uint *w_row = down_w + e_row * ulong(k_words);
-        const device T *s_r = down_s + e_row * ulong(num_groups);
-        const device T *b_r = has_bias ? (down_b + e_row * ulong(num_groups)) : s_r;
-        const device T *x_row = mid + pair * ulong(K);
-
-        float acc = dfm_moe_dot_w3_row<T, LANES_PER_ROW>(x_row, w_row, s_r, b_r, K, gs, has_bias, lane_in_row);
-        if (lane_in_row == 0u) {
-            float w = dfm_moe_read_f32(w_route, pair, p.w_dtype);
-            total = fma(w, float(T(acc)), total);
-        }
-    }
-
-    uint K_sh = p.K_sh;
-    uint sh_bits = (sh_bits_code == 0u) ? 3u : ((sh_bits_code == 1u) ? 4u : ((sh_bits_code == 2u) ? 6u : 8u));
-    uint sh_k_words = (K_sh * sh_bits) >> 5;
-    uint sh_num_groups = K_sh / sh_gs;
-    const device uint *sh_w_row = sh_w + ulong(r) * ulong(sh_k_words);
-    const device T *sh_s_r = sh_s + ulong(r) * ulong(sh_num_groups);
-    const device T *sh_b_r = sh_has_bias ? (sh_b + ulong(r) * ulong(sh_num_groups)) : sh_s_r;
-    const device T *sh_x_row = sh_x + ulong(m) * ulong(K_sh);
-
-    float sh_acc;
-    if (sh_bits == 3u) {
-        sh_acc = dfm_moe_dot_w3_row<T, LANES_PER_ROW>(sh_x_row, sh_w_row, sh_s_r, sh_b_r, K_sh, sh_gs, sh_has_bias, lane_in_row);
-    } else if (sh_bits == 4u) {
-        sh_acc = dfm_moe_dot_w4_row<T, LANES_PER_ROW>(sh_x_row, sh_w_row, sh_s_r, sh_b_r, K_sh, sh_gs, sh_has_bias, lane_in_row);
-    } else if (sh_bits == 6u) {
-        sh_acc = dfm_moe_dot_w6_row<T, LANES_PER_ROW>(sh_x_row, sh_w_row, sh_s_r, sh_b_r, K_sh, sh_gs, sh_has_bias, lane_in_row);
-    } else {
-        sh_acc = dfm_moe_dot_w8_row<T, LANES_PER_ROW>(sh_x_row, sh_w_row, sh_s_r, sh_b_r, K_sh, sh_gs, sh_has_bias, lane_in_row);
-    }
-
-    float mlp_v = 0.0f;
-    if (lane_in_row == 0u) {
-        ulong o_idx = ulong(m) * ulong(p.N) + ulong(r);
-        float rv = float(T(sh_acc));
-        uint rg_fl = p.res_gate_flags;
-        uint rg_mode = rg_fl & 3u;
-        if (rg_mode != 0u) {
-            bool rg_bcast = ((rg_fl >> 2) & 1u) != 0u;
-            uint rg_dt = (rg_fl >> 3) & 3u;
-            bool rg_round = ((rg_fl >> 5) & 1u) != 0u;
-            ulong g_idx = rg_bcast ? ulong(m) : o_idx;
-            float gv = dfm_moe_read_f32(sh_gate, g_idx, rg_dt);
-            if (rg_mode == 2u) {
-                gv = 1.0f / (1.0f + exp(-gv));
-                if (rg_round) gv = dfm_moe_round_dtype(gv, rg_dt);
-            }
-            rv = rv * gv;
-            if (rg_round) rv = float(T(rv));
-        }
-        if (((rg_fl >> 6) & 1u) != 0u) total = float(T(total));
-        mlp_v = float(T(total + rv));
-        if (!has_hc) {
-            out[o_idx] = T(mlp_v);
-        }
-    }
-
-    if (has_hc) {
-        float src_v = simd_shuffle(mlp_v, row_in_sg * LANES_PER_ROW);
-        uint G = p.hc_G;
-        float s_div = (p.hc_act_mode == 1u)
-            ? (hc_round_act ? float(T(as_type<float>(p.hc_sdiv_bits))) : as_type<float>(p.hc_sdiv_bits))
-            : 1.0f;
-        float s_mul = (p.hc_act_mode == 1u)
-            ? (hc_round_act ? float(T(as_type<float>(p.hc_smul_bits))) : as_type<float>(p.hc_smul_bits))
-            : 1.0f;
-        ulong s_base = ulong(m) * ulong(p.hc_s_stride) + ulong(p.hc_s_off);
-        ulong bg_base = ulong(m) * ulong(G) * ulong(p.N) + ulong(r);
-
-        for (uint g = lane_in_row; g < G; g += LANES_PER_ROW) {
-            float gv = float(hc_scale[s_base + ulong(g)]);
-            if (p.hc_act_mode == 1u) {
-                float sc = hc_round_act ? float(T(gv / s_div)) : (gv / s_div);
-                float sg = 1.0f / (1.0f + exp(-sc));
-                if (hc_round_act) sg = float(T(sg));
-                gv = s_mul * sg;
-                if (hc_round_act) gv = float(T(gv));
-            }
-            ulong h_off = bg_base + ulong(g) * ulong(p.N);
-            float bv = INPLACE ? float(out[h_off]) : float(hc_base[h_off]);
-            float prod = hc_round_act ? float(T(src_v * gv)) : (src_v * gv);
-            out[h_off] = T(bv + prod);
-        }
-    }
-}
-
-template <typename T, bool INPLACE>
-__attribute__((always_inline)) static inline void dfm_gather_qmm_w3_combine_shared_impl(
-    const device T *mid,
-    const device uint *down_w,
-    const device T *down_s,
-    const device T *down_b,
-    const device uchar *rhs_idx,
-    const device uchar *w_route,
-    const device T *sh_x,
-    const device uint *sh_w,
-    const device T *sh_s,
-    const device T *sh_b,
-    const device uchar *sh_gate,
-    const device T *hc_base,
-    const device T *hc_scale,
-    device T *out,
-    constant GatherQmmCombineSharedParams &p,
-    uint2 tgid,
-    uint sid,
-    uint lid,
-    uint tg_size
-) {
-    uint num_sgs = tg_size >> 5;
-    if (p.lanes_per_row == 8u) {
-        dfm_gather_qmm_w3_combine_shared_lanes<T, INPLACE, 8u>(
-            mid, down_w, down_s, down_b, rhs_idx, w_route,
-            sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,
-            tgid, sid, lid, num_sgs
-        );
-    } else if (p.lanes_per_row == 16u) {
-        dfm_gather_qmm_w3_combine_shared_lanes<T, INPLACE, 16u>(
-            mid, down_w, down_s, down_b, rhs_idx, w_route,
-            sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,
-            tgid, sid, lid, num_sgs
-        );
-    } else {
-        dfm_gather_qmm_w3_combine_shared_lanes<T, INPLACE, 32u>(
-            mid, down_w, down_s, down_b, rhs_idx, w_route,
-            sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,
-            tgid, sid, lid, num_sgs
-        );
-    }
-}
-
-#define DEFINE_GATHER_QMM_W3_COMBINE_SHARED(SFX, T)                                       \
-kernel void dfm_m4_gather_qmm_w3_combine_shared_##SFX(                                    \
-    const device T *mid [[buffer(0)]],                                                    \
-    const device uint *down_w [[buffer(1)]],                                              \
-    const device T *down_s [[buffer(2)]],                                                 \
-    const device T *down_b [[buffer(3)]],                                                 \
-    const device uchar *rhs_idx [[buffer(4)]],                                            \
-    const device uchar *w_route [[buffer(5)]],                                            \
-    const device T *sh_x [[buffer(6)]],                                                   \
-    const device uint *sh_w [[buffer(7)]],                                                \
-    const device T *sh_s [[buffer(8)]],                                                   \
-    const device T *sh_b [[buffer(9)]],                                                   \
-    const device uchar *sh_gate [[buffer(10)]],                                           \
-    const device T *hc_base [[buffer(11)]],                                               \
-    const device T *hc_scale [[buffer(12)]],                                              \
-    device T *out [[buffer(13)]],                                                         \
-    constant GatherQmmCombineSharedParams &p [[buffer(14)]],                              \
-    uint2 tgid [[threadgroup_position_in_grid]],                                          \
-    uint sid [[simdgroup_index_in_threadgroup]],                                          \
-    uint lid [[thread_index_in_simdgroup]],                                               \
-    uint2 tg_size [[threads_per_threadgroup]]                                             \
-) {                                                                                       \
-    dfm_gather_qmm_w3_combine_shared_impl<T, false>(                                      \
-        mid, down_w, down_s, down_b, rhs_idx, w_route,                                    \
-        sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,                       \
-        tgid, sid, lid, tg_size.x                                                         \
-    );                                                                                    \
-}                                                                                         \
-kernel void dfm_m4_gather_qmm_w3_combine_shared_##SFX##_inplace(                          \
-    const device T *mid [[buffer(0)]],                                                    \
-    const device uint *down_w [[buffer(1)]],                                              \
-    const device T *down_s [[buffer(2)]],                                                 \
-    const device T *down_b [[buffer(3)]],                                                 \
-    const device uchar *rhs_idx [[buffer(4)]],                                            \
-    const device uchar *w_route [[buffer(5)]],                                            \
-    const device T *sh_x [[buffer(6)]],                                                   \
-    const device uint *sh_w [[buffer(7)]],                                                \
-    const device T *sh_s [[buffer(8)]],                                                   \
-    const device T *sh_b [[buffer(9)]],                                                   \
-    const device uchar *sh_gate [[buffer(10)]],                                           \
-    const device T *hc_base [[buffer(11)]],                                               \
-    const device T *hc_scale [[buffer(12)]],                                              \
-    device T *out [[buffer(13)]],                                                         \
-    constant GatherQmmCombineSharedParams &p [[buffer(14)]],                              \
-    uint2 tgid [[threadgroup_position_in_grid]],                                          \
-    uint sid [[simdgroup_index_in_threadgroup]],                                          \
-    uint lid [[thread_index_in_simdgroup]],                                               \
-    uint2 tg_size [[threads_per_threadgroup]]                                             \
-) {                                                                                       \
-    dfm_gather_qmm_w3_combine_shared_impl<T, true>(                                       \
-        mid, down_w, down_s, down_b, rhs_idx, w_route,                                    \
-        sh_x, sh_w, sh_s, sh_b, sh_gate, hc_base, hc_scale, out, p,                       \
-        tgid, sid, lid, tg_size.x                                                         \
-    );                                                                                    \
-}
-
-DEFINE_GATHER_QMM_W3_COMBINE_SHARED(bf16, bfloat)
-DEFINE_GATHER_QMM_W3_COMBINE_SHARED(f16,  half)
-
-/* 7e. W3 / W6 GPU-Sorted Expert-Stationary NAX Prefill (1x4 SG, BN=64, BK=64) */
+/* 7b. W3 / W6 GPU-Sorted Expert-Stationary NAX Prefill (1x4 SG, BN=64, BK=64) */
 template <typename T, int BITS, int BM_TILE>
 static inline void dfm_gather_qmm_w36_expert_nax(
     const device T *x,
@@ -3439,17 +2982,7 @@ static void dfm_gather_qmm_w36_expert_impl(
     if (start + count > p.pairs) count = p.pairs - start;
 
     if (raw_e >= p.E) {
-        uint total = count * 64u;
-        for (uint i = tid; i < total; i += 128u) {
-            uint ci = i >> 6;
-            uint col = n0 + (i & 63u);
-            if (col < p.N) {
-                uint pair = sorted_pairs[start + ci];
-                if (pair < p.pairs) {
-                    out[ulong(pair) * ulong(p.N) + ulong(col)] = T(0.0f);
-                }
-            }
-        }
+        dfm_moe_zero_oob_tile<T, 64u>(sorted_pairs, out, start, count, n0, p.N, p.pairs, tid);
         return;
     }
 

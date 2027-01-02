@@ -66,16 +66,7 @@ ALLOWED_DYNAMIC_ARRAY_ALLOCAS = {
     "lm_head_shortlist.metal": {},
     "matmul2d_v2.metal": {},
     "moe.metal": {
-        "[2 x <4 x float>]": 8,
-        "[2 x bfloat addrspace(1)*]": 2,
-        "[2 x half addrspace(1)*]": 2,
-        "[2 x i32]": 5,
-        "[2 x i8]": 4,
-        "[3 x <4 x float>]": 8,
-        "[3 x bfloat addrspace(1)*]": 2,
-        "[3 x half addrspace(1)*]": 2,
-        "[3 x i32]": 4,
-        "[3 x i8]": 4,
+        "[2 x i32]": 1,
         "[5 x i32]": 2,
     },
     "mxfp4.metal": {
@@ -122,12 +113,7 @@ ALLOWED_LOOP_DIVS = {
     "matmul2d_v2.metal": {
         "dfm_m4_gemm_fp8_e4m3_nt_persist": 7,
     },
-    "moe.metal": {
-        "dfm_m4_moe_route_plan": 2,
-        "dfm_m4_gather_qmm_w4g64_expert_glu_bf16": 2,
-        "dfm_m4_gather_qmm_w4g64_expert_glu_f16": 2,
-        "dfm_moe_expert_glu_unaligned_x": 2,
-    },
+    "moe.metal": {},
     "mxfp4.metal": {},
     "norm_rope.metal": {},
     "qmm_gemv.metal": {},
