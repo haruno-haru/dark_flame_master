@@ -291,6 +291,64 @@ static void dfm_flash_prefill_nax_f32_impl(
     }
 }
 
+template <typename T>
+__attribute__((always_inline)) static inline void dfm_flash_fa4_online_row(
+    const thread float s_row[8],
+    thread float &m_acc,
+    thread float &wsum_lane,
+    thread float &alpha_out,
+    thread T p_out[8]
+) {
+    constexpr float k_tau_log2 = 2.0f;
+    /* Power-of-two scale bias: 2^-20 keeps up to 262,144 uniform V=BF16_MAX keys < FLT_MAX
+     * with zero runtime rescale guard and zero bf16 mantissa loss; f16 accumulates in FP32
+     * where F16_MAX=65504 cannot overflow for any valid 32-bit sequence length. */
+    constexpr float k_bias = is_same_v<T, bfloat> ? -20.0f : 0.0f;
+
+    float lm = -INFINITY;
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 8; j++) {
+        lm = (isnan(lm) || isnan(s_row[j])) ? NAN : max(lm, s_row[j]);
+    }
+    float x1 = simd_shuffle_xor(lm, 1u);
+    lm = (isnan(lm) || isnan(x1)) ? NAN : max(lm, x1);
+    float x8 = simd_shuffle_xor(lm, 8u);
+    float rm = (isnan(lm) || isnan(x8)) ? NAN : max(lm, x8);
+
+    alpha_out = 1.0f;
+    if (isnan(rm) || (isinf(rm) && rm > 0.0f) || isnan(wsum_lane)) {
+        m_acc = NAN;
+        wsum_lane = NAN;
+        alpha_out = NAN;
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 8; j++) p_out[j] = T(0.0f);
+    } else if (rm == -INFINITY) {
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 8; j++) p_out[j] = T(0.0f);
+    } else {
+        if (m_acc == -INFINITY) {
+            m_acc = rm;
+        } else {
+            float d_log2 = (rm > m_acc) ? ((rm - m_acc) * DFM_LOG2E) : 0.0f;
+            if (d_log2 >= k_tau_log2) {
+                float a = exp2((m_acc - rm) * DFM_LOG2E);
+                m_acc = rm;
+                wsum_lane *= a;
+                alpha_out = a;
+            }
+        }
+        float lw = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 8; j++) {
+            float sv = s_row[j];
+            T pq = (sv == -INFINITY) ? T(0.0f) : T(exp2(fma(sv - m_acc, DFM_LOG2E, k_bias)));
+            p_out[j] = pq;
+            lw += float(pq);
+        }
+        wsum_lane += lw;
+    }
+}
+
 /* Register-softmax NAX FlashAttention Prefill for bf16/f16 (zero S/alpha SMEM, 5 KB P SMEM!) */
 template <typename T, int D>
 __attribute__((always_inline)) static void dfm_flash_prefill_reg32_impl(
@@ -386,8 +444,8 @@ __attribute__((always_inline)) static void dfm_flash_prefill_reg32_impl(
     uint qr0 = q_blk + uint(sg_row0) + sc_y;
     uint qr1 = qr0 + 8u;
 
-    float m0 = -INFINITY, l0 = 0.0f, wsum0 = 0.0f;
-    float m1 = -INFINITY, l1 = 0.0f, wsum1 = 0.0f;
+    float m0 = -INFINITY, wsum0 = 0.0f;
+    float m1 = -INFINITY, wsum1 = 0.0f;
 
     long sg_min_q = long(q_blk + uint(sg_row0));
     bool q_in_bounds = (q_blk + uint(sg_row0) + 16u <= S_q);
@@ -420,14 +478,11 @@ __attribute__((always_inline)) static void dfm_flash_prefill_reg32_impl(
 
         bool interior = !has_mask && (k0 + uint(BN) <= S_kv) &&
                         (!causal || (long(k0 + uint(BN) - 1u) <= sg_min_q + diag_shift));
-        float lm0 = -INFINITY, lm1 = -INFINITY;
         if (interior) {
             #pragma clang loop unroll(full)
             for (int j = 0; j < 8; j++) {
                 s0[j] *= scale;
                 s1[j] *= scale;
-                lm0 = (isnan(lm0) || isnan(s0[j])) ? NAN : max(lm0, s0[j]);
-                lm1 = (isnan(lm1) || isnan(s1[j])) ? NAN : max(lm1, s1[j]);
             }
         } else {
             #pragma clang loop unroll(full)
@@ -439,113 +494,13 @@ __attribute__((always_inline)) static void dfm_flash_prefill_reg32_impl(
                 bool msk1 = oob || km || (causal && long(gk) > long(qr1) + diag_shift);
                 s0[j] = msk0 ? -INFINITY : (s0[j] * scale);
                 s1[j] = msk1 ? -INFINITY : (s1[j] * scale);
-                lm0 = (isnan(lm0) || isnan(s0[j])) ? NAN : max(lm0, s0[j]);
-                lm1 = (isnan(lm1) || isnan(s1[j])) ? NAN : max(lm1, s1[j]);
             }
         }
 
-        auto smax4 = [](float v) {
-            float x1 = simd_shuffle_xor(v, 1u);
-            v = (isnan(v) || isnan(x1)) ? NAN : max(v, x1);
-            float x8 = simd_shuffle_xor(v, 8u);
-            return (isnan(v) || isnan(x8)) ? NAN : max(v, x8);
-        };
-        float rm0 = smax4(lm0);
-        float rm1 = smax4(lm1);
-
-        float a0 = 1.0f, a1 = 1.0f;
+        float a0, a1;
         T p0[8], p1[8];
-        if (isnan(rm0) || isnan(l0)) {
-            m0 = NAN; l0 = NAN; wsum0 = NAN; a0 = NAN;
-            #pragma clang loop unroll(full)
-            for (int j = 0; j < 8; j++) p0[j] = T(0.0f);
-        } else if (rm0 == -INFINITY) {
-            #pragma clang loop unroll(full)
-            for (int j = 0; j < 8; j++) p0[j] = T(0.0f);
-        } else {
-            /* Half-scaled rounded-weight convex combination: prevents V=BF16_MAX/F16_MAX matmul2d
-             * overflow while tracking exact rounded weight sum wsum to eliminate weight-rounding bias. */
-            float pf0[8];
-            float ls0 = 0.0f;
-            #pragma clang loop unroll(full)
-            for (int j = 0; j < 8; j++) {
-                float pv = (s0[j] == -INFINITY) ? 0.0f : exp2((s0[j] - rm0) * DFM_LOG2E);
-                pf0[j] = pv;
-                ls0 += pv;
-            }
-            float rs0 = ls0 + simd_shuffle_xor(ls0, 1u);
-            rs0 += simd_shuffle_xor(rs0, 8u);
-            float mn0 = (l0 == 0.0f) ? rm0 : max(m0, rm0);
-            float l_old0 = (l0 > 0.0f) ? (l0 * exp2((m0 - mn0) * DFM_LOG2E)) : 0.0f;
-            float l_cur0 = rs0 * exp2((rm0 - mn0) * DFM_LOG2E);
-            float l_new0 = l_old0 + l_cur0;
-            float w_cur0;
-            if (l_cur0 <= l_old0) {
-                w_cur0 = l_cur0 / l_new0;
-                a0 = 1.0f - w_cur0;
-            } else {
-                a0 = l_old0 / l_new0;
-                w_cur0 = 1.0f - a0;
-            }
-            float p_scale0 = (0.5f * w_cur0) / rs0;
-            float lw0 = 0.0f;
-            #pragma clang loop unroll(full)
-            for (int j = 0; j < 8; j++) {
-                T pq = T(pf0[j] * p_scale0);
-                p0[j] = pq;
-                lw0 += float(pq);
-            }
-            float rw0 = lw0 + simd_shuffle_xor(lw0, 1u);
-            rw0 += simd_shuffle_xor(rw0, 8u);
-            wsum0 = fma(wsum0, a0, rw0);
-            l0 = l_new0;
-            m0 = mn0;
-        }
-
-        if (isnan(rm1) || isnan(l1)) {
-            m1 = NAN; l1 = NAN; wsum1 = NAN; a1 = NAN;
-            #pragma clang loop unroll(full)
-            for (int j = 0; j < 8; j++) p1[j] = T(0.0f);
-        } else if (rm1 == -INFINITY) {
-            #pragma clang loop unroll(full)
-            for (int j = 0; j < 8; j++) p1[j] = T(0.0f);
-        } else {
-            float pf1[8];
-            float ls1 = 0.0f;
-            #pragma clang loop unroll(full)
-            for (int j = 0; j < 8; j++) {
-                float pv = (s1[j] == -INFINITY) ? 0.0f : exp2((s1[j] - rm1) * DFM_LOG2E);
-                pf1[j] = pv;
-                ls1 += pv;
-            }
-            float rs1 = ls1 + simd_shuffle_xor(ls1, 1u);
-            rs1 += simd_shuffle_xor(rs1, 8u);
-            float mn1 = (l1 == 0.0f) ? rm1 : max(m1, rm1);
-            float l_old1 = (l1 > 0.0f) ? (l1 * exp2((m1 - mn1) * DFM_LOG2E)) : 0.0f;
-            float l_cur1 = rs1 * exp2((rm1 - mn1) * DFM_LOG2E);
-            float l_new1 = l_old1 + l_cur1;
-            float w_cur1;
-            if (l_cur1 <= l_old1) {
-                w_cur1 = l_cur1 / l_new1;
-                a1 = 1.0f - w_cur1;
-            } else {
-                a1 = l_old1 / l_new1;
-                w_cur1 = 1.0f - a1;
-            }
-            float p_scale1 = (0.5f * w_cur1) / rs1;
-            float lw1 = 0.0f;
-            #pragma clang loop unroll(full)
-            for (int j = 0; j < 8; j++) {
-                T pq = T(pf1[j] * p_scale1);
-                p1[j] = pq;
-                lw1 += float(pq);
-            }
-            float rw1 = lw1 + simd_shuffle_xor(lw1, 1u);
-            rw1 += simd_shuffle_xor(rw1, 8u);
-            wsum1 = fma(wsum1, a1, rw1);
-            l1 = l_new1;
-            m1 = mn1;
-        }
+        dfm_flash_fa4_online_row<T>(s0, m0, wsum0, a0, p0);
+        dfm_flash_fa4_online_row<T>(s1, m1, wsum1, a1, p1);
 
         *reinterpret_cast<threadgroup Vec4 *>(sg_p + sc_y * uint(P_STRIDE) + sc_x) =
             Vec4(p0[0], p0[1], p0[2], p0[3]);
@@ -558,13 +513,21 @@ __attribute__((always_inline)) static void dfm_flash_prefill_reg32_impl(
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
         if (k0 > 0u) {
-            #pragma clang loop unroll(full)
-            for (uint blk = 0u; blk < uint(D_BLKS); blk++) {
-                uint base = blk * 8u;
-                o_coop[base + 0u] *= a0; o_coop[base + 1u] *= a0;
-                o_coop[base + 2u] *= a0; o_coop[base + 3u] *= a0;
-                o_coop[base + 4u] *= a1; o_coop[base + 5u] *= a1;
-                o_coop[base + 6u] *= a1; o_coop[base + 7u] *= a1;
+            if (simd_any(a0 != 1.0f)) {
+                #pragma clang loop unroll(full)
+                for (uint blk = 0u; blk < uint(D_BLKS); blk++) {
+                    uint base = blk * 8u;
+                    o_coop[base + 0u] *= a0; o_coop[base + 1u] *= a0;
+                    o_coop[base + 2u] *= a0; o_coop[base + 3u] *= a0;
+                }
+            }
+            if (simd_any(a1 != 1.0f)) {
+                #pragma clang loop unroll(full)
+                for (uint blk = 0u; blk < uint(D_BLKS); blk++) {
+                    uint base = blk * 8u;
+                    o_coop[base + 4u] *= a1; o_coop[base + 5u] *= a1;
+                    o_coop[base + 6u] *= a1; o_coop[base + 7u] *= a1;
+                }
             }
         }
         if (kv_in_bounds) {
@@ -577,8 +540,12 @@ __attribute__((always_inline)) static void dfm_flash_prefill_reg32_impl(
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    float inv0 = (l0 > 0.0f && isfinite(l0) && wsum0 > 0.0f && isfinite(wsum0)) ? (1.0f / wsum0) : NAN;
-    float inv1 = (l1 > 0.0f && isfinite(l1) && wsum1 > 0.0f && isfinite(wsum1)) ? (1.0f / wsum1) : NAN;
+    wsum0 += simd_shuffle_xor(wsum0, 1u);
+    wsum0 += simd_shuffle_xor(wsum0, 8u);
+    wsum1 += simd_shuffle_xor(wsum1, 1u);
+    wsum1 += simd_shuffle_xor(wsum1, 8u);
+    float inv0 = (wsum0 > 0.0f && isfinite(wsum0)) ? (1.0f / wsum0) : NAN;
+    float inv1 = (wsum1 > 0.0f && isfinite(wsum1)) ? (1.0f / wsum1) : NAN;
     bool aligned_o = ((ulong(O + q_base) & 7ul) == 0ul);
     #pragma clang loop unroll(full)
     for (uint blk = 0u; blk < uint(D_BLKS); blk++) {
@@ -671,73 +638,6 @@ static inline T dfm_prefill_apply_gate(T val, T g_raw, bool gate_native) {
     float gf = float(g_raw);
     float gs = 1.0f / (1.0f + exp(-gf));
     return T(float(val) * gs);
-}
-
-template <typename T>
-__attribute__((always_inline)) static inline void dfm_prefill_d256_online_row(
-    const thread float s_row[8],
-    thread float &m,
-    thread float &l,
-    thread float &wsum,
-    thread float &alpha_out,
-    thread T p_out[8]
-) {
-    float lm = -INFINITY;
-    #pragma clang loop unroll(full)
-    for (int j = 0; j < 8; j++) {
-        lm = (isnan(lm) || isnan(s_row[j])) ? NAN : max(lm, s_row[j]);
-    }
-    float x1 = simd_shuffle_xor(lm, 1u);
-    lm = (isnan(lm) || isnan(x1)) ? NAN : max(lm, x1);
-    float x8 = simd_shuffle_xor(lm, 8u);
-    float rm = (isnan(lm) || isnan(x8)) ? NAN : max(lm, x8);
-
-    alpha_out = 1.0f;
-    if (isnan(rm) || isnan(l)) {
-        m = NAN; l = NAN; wsum = NAN; alpha_out = NAN;
-        #pragma clang loop unroll(full)
-        for (int j = 0; j < 8; j++) p_out[j] = T(0.0f);
-    } else if (rm == -INFINITY) {
-        #pragma clang loop unroll(full)
-        for (int j = 0; j < 8; j++) p_out[j] = T(0.0f);
-    } else {
-        float pf[8];
-        float ls = 0.0f;
-        #pragma clang loop unroll(full)
-        for (int j = 0; j < 8; j++) {
-            float pv = (s_row[j] == -INFINITY) ? 0.0f : exp2((s_row[j] - rm) * DFM_LOG2E);
-            pf[j] = pv;
-            ls += pv;
-        }
-        float rs = ls + simd_shuffle_xor(ls, 1u);
-        rs += simd_shuffle_xor(rs, 8u);
-        float mn = (l == 0.0f) ? rm : max(m, rm);
-        float l_old = (l > 0.0f) ? (l * exp2((m - mn) * DFM_LOG2E)) : 0.0f;
-        float l_cur = rs * exp2((rm - mn) * DFM_LOG2E);
-        float l_new = l_old + l_cur;
-        float w_cur;
-        if (l_cur <= l_old) {
-            w_cur = l_cur / l_new;
-            alpha_out = 1.0f - w_cur;
-        } else {
-            alpha_out = l_old / l_new;
-            w_cur = 1.0f - alpha_out;
-        }
-        constexpr float k_p_mult = is_same_v<T, half> ? 32768.0f : 0.5f;
-        float p_scale = (k_p_mult * w_cur) / rs;
-        float lw = 0.0f;
-        #pragma clang loop unroll(full)
-        for (int j = 0; j < 8; j++) {
-            T pq = T(pf[j] * p_scale);
-            p_out[j] = pq;
-            lw += float(pq);
-        }
-        float rw = lw + simd_shuffle_xor(lw, 1u);
-        rw += simd_shuffle_xor(rw, 8u);
-        wsum = fma(wsum, alpha_out, rw);
-        l = l_new;
-        m = mn;
-    }
 }
 
 template <typename T>
@@ -862,8 +762,8 @@ __attribute__((always_inline)) static void dfm_flash_prefill_d256_impl(
 
         uint qr0 = q_blk + sc_y;
         uint qr1 = qr0 + 8u;
-        float m0 = -INFINITY, l0 = 0.0f, wsum0 = 0.0f;
-        float m1 = -INFINITY, l1 = 0.0f, wsum1 = 0.0f;
+        float m0 = -INFINITY, wsum0 = 0.0f;
+        float m1 = -INFINITY, wsum1 = 0.0f;
         bool any_valid0 = false, any_valid1 = false;
 
         bool q_in_bounds = (q_blk + 16u <= S_q);
@@ -937,8 +837,8 @@ __attribute__((always_inline)) static void dfm_flash_prefill_d256_impl(
             float wsum0_prev = wsum0, wsum1_prev = wsum1;
             float a0, a1;
             T p0[8], p1[8];
-            dfm_prefill_d256_online_row<T>(s0, m0, l0, wsum0, a0, p0);
-            dfm_prefill_d256_online_row<T>(s1, m1, l1, wsum1, a1, p1);
+            dfm_flash_fa4_online_row<T>(s0, m0, wsum0, a0, p0);
+            dfm_flash_fa4_online_row<T>(s1, m1, wsum1, a1, p1);
 
             if (sid == 0u) {
                 *reinterpret_cast<threadgroup Vec4 *>(smem_p + sc_y * uint(P_STRIDE) + sc_x) =
@@ -990,13 +890,21 @@ __attribute__((always_inline)) static void dfm_flash_prefill_d256_impl(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (k0 > 0u) {
-                #pragma clang loop unroll(full)
-                for (uint blk = 0u; blk < uint(D_BLKS); blk++) {
-                    uint base = blk * 8u;
-                    o_coop[base + 0u] *= a0; o_coop[base + 1u] *= a0;
-                    o_coop[base + 2u] *= a0; o_coop[base + 3u] *= a0;
-                    o_coop[base + 4u] *= a1; o_coop[base + 5u] *= a1;
-                    o_coop[base + 6u] *= a1; o_coop[base + 7u] *= a1;
+                if (simd_any(a0 != 1.0f)) {
+                    #pragma clang loop unroll(full)
+                    for (uint blk = 0u; blk < uint(D_BLKS); blk++) {
+                        uint base = blk * 8u;
+                        o_coop[base + 0u] *= a0; o_coop[base + 1u] *= a0;
+                        o_coop[base + 2u] *= a0; o_coop[base + 3u] *= a0;
+                    }
+                }
+                if (simd_any(a1 != 1.0f)) {
+                    #pragma clang loop unroll(full)
+                    for (uint blk = 0u; blk < uint(D_BLKS); blk++) {
+                        uint base = blk * 8u;
+                        o_coop[base + 4u] *= a1; o_coop[base + 5u] *= a1;
+                        o_coop[base + 6u] *= a1; o_coop[base + 7u] *= a1;
+                    }
                 }
             }
             bool v_bad = false;
@@ -1017,9 +925,6 @@ __attribute__((always_inline)) static void dfm_flash_prefill_d256_impl(
                  * so low-weight positive probabilities never underflow to 0.0h before multiplying Inf. */
                 threadgroup float *smem_pf = reinterpret_cast<threadgroup float *>(sm_raw + 608);
                 if (sid == 0u) {
-                    constexpr float k_p_mult = is_same_v<T, half> ? 32768.0f : 0.5f;
-                    float inv_l0 = (l0 > 0.0f && isfinite(l0)) ? (k_p_mult / l0) : 0.0f;
-                    float inv_l1 = (l1 > 0.0f && isfinite(l1)) ? (k_p_mult / l1) : 0.0f;
                     float st_fb[16];
                     #pragma clang loop unroll(full)
                     for (uint i = 0u; i < 16u; i++) {
@@ -1044,10 +949,11 @@ __attribute__((always_inline)) static void dfm_flash_prefill_d256_impl(
                         bool msk1 = oob || km || (causal && (long(gk_u) - long(qr1) > base_pos));
                         float sv0 = msk0 ? -INFINITY : (s0_fb[j] * scale);
                         float sv1 = msk1 ? -INFINITY : (s1_fb[j] * scale);
+                        constexpr float k_fb_bias = is_same_v<T, bfloat> ? -20.0f : 0.0f;
                         smem_pf[sc_y * 32u + col] =
-                            (sv0 == -INFINITY) ? 0.0f : (exp2((sv0 - m0) * DFM_LOG2E) * inv_l0);
+                            (sv0 == -INFINITY) ? 0.0f : exp2(fma(sv0 - m0, DFM_LOG2E, k_fb_bias));
                         smem_pf[(sc_y + 8u) * 32u + col] =
-                            (sv1 == -INFINITY) ? 0.0f : (exp2((sv1 - m1) * DFM_LOG2E) * inv_l1);
+                            (sv1 == -INFINITY) ? 0.0f : exp2(fma(sv1 - m1, DFM_LOG2E, k_fb_bias));
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1087,16 +993,20 @@ __attribute__((always_inline)) static void dfm_flash_prefill_d256_impl(
                         }
                     }
                 }
-                if (!isnan(wsum0)) wsum0 = fma(wsum0_prev, a0, rw0_f);
-                if (!isnan(wsum1)) wsum1 = fma(wsum1_prev, a1, rw1_f);
+                if (!isnan(wsum0)) wsum0 = fma(wsum0_prev, a0, (sc_x == 0u) ? rw0_f : 0.0f);
+                if (!isnan(wsum1)) wsum1 = fma(wsum1_prev, a1, (sc_x == 0u) ? rw1_f : 0.0f);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        bool ok0 = (l0 > 0.0f && isfinite(l0) && wsum0 > 0.0f && isfinite(wsum0));
-        bool ok1 = (l1 > 0.0f && isfinite(l1) && wsum1 > 0.0f && isfinite(wsum1));
-        bool nan0 = isnan(l0) || isnan(wsum0) || (!ok0 && any_valid0);
-        bool nan1 = isnan(l1) || isnan(wsum1) || (!ok1 && any_valid1);
+        wsum0 += simd_shuffle_xor(wsum0, 1u);
+        wsum0 += simd_shuffle_xor(wsum0, 8u);
+        wsum1 += simd_shuffle_xor(wsum1, 1u);
+        wsum1 += simd_shuffle_xor(wsum1, 8u);
+        bool ok0 = (wsum0 > 0.0f && isfinite(wsum0));
+        bool ok1 = (wsum1 > 0.0f && isfinite(wsum1));
+        bool nan0 = isnan(wsum0) || (!ok0 && any_valid0);
+        bool nan1 = isnan(wsum1) || (!ok1 && any_valid1);
         float inv0 = ok0 ? (1.0f / wsum0) : 0.0f;
         float inv1 = ok1 ? (1.0f / wsum1) : 0.0f;
         float empty_v = zero_on_empty ? 0.0f : NAN;
@@ -1213,8 +1123,8 @@ __attribute__((always_inline)) static void dfm_flash_prefill_d256_impl(
     #pragma clang loop unroll(full)
     for (uint i = 0u; i < uint(D_BLKS * 8); ++i) o_coop[i] = 0.0f;
 
-    float m0 = -INFINITY, l0 = 0.0f, wsum0 = 0.0f;
-    float m1 = -INFINITY, l1 = 0.0f, wsum1 = 0.0f;
+    float m0 = -INFINITY, wsum0 = 0.0f;
+    float m1 = -INFINITY, wsum1 = 0.0f;
     bool has_acc = false;
 
     uint g_row = tid >> 2;        /* 0..31 */
@@ -1290,8 +1200,8 @@ __attribute__((always_inline)) static void dfm_flash_prefill_d256_impl(
         float wsum0_prev = wsum0, wsum1_prev = wsum1;
         float a0, a1;
         T p0[8], p1[8];
-        dfm_prefill_d256_online_row<T>(s0, m0, l0, wsum0, a0, p0);
-        dfm_prefill_d256_online_row<T>(s1, m1, l1, wsum1, a1, p1);
+        dfm_flash_fa4_online_row<T>(s0, m0, wsum0, a0, p0);
+        dfm_flash_fa4_online_row<T>(s1, m1, wsum1, a1, p1);
 
         if (sid == 0u) {
             *reinterpret_cast<threadgroup Vec4 *>(smem_p + sc_y * uint(P_STRIDE) + sc_x) =
@@ -1304,15 +1214,13 @@ __attribute__((always_inline)) static void dfm_flash_prefill_d256_impl(
                 Vec4(p1[4], p1[5], p1[6], p1[7]);
             if constexpr (is_same_v<T, half>) {
                 threadgroup float *smem_pf_sp = reinterpret_cast<threadgroup float *>(sm_raw + 1664);
-                float inv_l0 = (l0 > 0.0f && isfinite(l0)) ? (32768.0f / l0) : 0.0f;
-                float inv_l1 = (l1 > 0.0f && isfinite(l1)) ? (32768.0f / l1) : 0.0f;
                 #pragma clang loop unroll(full)
                 for (int j = 0; j < 8; j++) {
                     uint col = sc_x + uint((j & 3) + ((j >> 2) * 16));
                     smem_pf_sp[sc_y * 32u + col] =
-                        (s0[j] == -INFINITY) ? 0.0f : (exp2((s0[j] - m0) * DFM_LOG2E) * inv_l0);
+                        (s0[j] == -INFINITY) ? 0.0f : exp2((s0[j] - m0) * DFM_LOG2E);
                     smem_pf_sp[(sc_y + 8u) * 32u + col] =
-                        (s1[j] == -INFINITY) ? 0.0f : (exp2((s1[j] - m1) * DFM_LOG2E) * inv_l1);
+                        (s1[j] == -INFINITY) ? 0.0f : exp2((s1[j] - m1) * DFM_LOG2E);
                 }
             }
         }
@@ -1342,13 +1250,21 @@ __attribute__((always_inline)) static void dfm_flash_prefill_d256_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (has_acc) {
-            #pragma clang loop unroll(full)
-            for (uint blk = 0u; blk < uint(D_BLKS); blk++) {
-                uint base = blk * 8u;
-                o_coop[base + 0u] *= a0; o_coop[base + 1u] *= a0;
-                o_coop[base + 2u] *= a0; o_coop[base + 3u] *= a0;
-                o_coop[base + 4u] *= a1; o_coop[base + 5u] *= a1;
-                o_coop[base + 6u] *= a1; o_coop[base + 7u] *= a1;
+            if (simd_any(a0 != 1.0f)) {
+                #pragma clang loop unroll(full)
+                for (uint blk = 0u; blk < uint(D_BLKS); blk++) {
+                    uint base = blk * 8u;
+                    o_coop[base + 0u] *= a0; o_coop[base + 1u] *= a0;
+                    o_coop[base + 2u] *= a0; o_coop[base + 3u] *= a0;
+                }
+            }
+            if (simd_any(a1 != 1.0f)) {
+                #pragma clang loop unroll(full)
+                for (uint blk = 0u; blk < uint(D_BLKS); blk++) {
+                    uint base = blk * 8u;
+                    o_coop[base + 4u] *= a1; o_coop[base + 5u] *= a1;
+                    o_coop[base + 6u] *= a1; o_coop[base + 7u] *= a1;
+                }
             }
         }
         bool sp_v_bad = false;
@@ -1386,17 +1302,21 @@ __attribute__((always_inline)) static void dfm_flash_prefill_d256_impl(
                     }
                 }
             }
-            if (!isnan(wsum0)) wsum0 = fma(wsum0_prev, a0, rw0_f);
-            if (!isnan(wsum1)) wsum1 = fma(wsum1_prev, a1, rw1_f);
+            if (!isnan(wsum0)) wsum0 = fma(wsum0_prev, a0, (sc_x == 0u) ? rw0_f : 0.0f);
+            if (!isnan(wsum1)) wsum1 = fma(wsum1_prev, a1, (sc_x == 0u) ? rw1_f : 0.0f);
         }
         has_acc = true;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    bool ok0 = (l0 > 0.0f && isfinite(l0) && wsum0 > 0.0f && isfinite(wsum0));
-    bool ok1 = (l1 > 0.0f && isfinite(l1) && wsum1 > 0.0f && isfinite(wsum1));
-    bool nan0 = isnan(l0) || isnan(wsum0) || (!ok0 && has_acc);
-    bool nan1 = isnan(l1) || isnan(wsum1) || (!ok1 && has_acc);
+    wsum0 += simd_shuffle_xor(wsum0, 1u);
+    wsum0 += simd_shuffle_xor(wsum0, 8u);
+    wsum1 += simd_shuffle_xor(wsum1, 1u);
+    wsum1 += simd_shuffle_xor(wsum1, 8u);
+    bool ok0 = (wsum0 > 0.0f && isfinite(wsum0));
+    bool ok1 = (wsum1 > 0.0f && isfinite(wsum1));
+    bool nan0 = isnan(wsum0) || (!ok0 && has_acc);
+    bool nan1 = isnan(wsum1) || (!ok1 && has_acc);
     float inv0 = ok0 ? (1.0f / wsum0) : 0.0f;
     float inv1 = ok1 ? (1.0f / wsum1) : 0.0f;
     float empty_v = zero_on_empty ? 0.0f : NAN;

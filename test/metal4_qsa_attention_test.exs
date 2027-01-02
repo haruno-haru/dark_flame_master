@@ -1035,6 +1035,56 @@ defmodule DarkFlameMaster.Metal4QsaAttentionTest do
     end
 
     @tag :gpu
+    test "D=256 prefill preserves accuracy across monotone-rising block maxima and V=BF16_MAX/F16_MAX" do
+      if prefill_nax_ok?() do
+        {t, hq, hkv, d} = {256, 4, 2, 256}
+        fun = fn qt, kt, vt, pt -> Attention.flash_gqa(qt, kt, vt, pt, nil, causal: true) end
+        pos0 = s64(0)
+
+        for {dtype, tol} <- [{{:f, 16}, 5.0e-3}, {{:bf, 16}, 2.0e-2}] do
+          k_ramp =
+            Nx.iota({1, hkv, t, 1}, axis: 2, type: :f32, backend: Nx.BinaryBackend)
+            |> Nx.multiply(0.04 * :math.sqrt(d))
+
+          k_noise = aperiodic_tensor({1, hkv, t, d - 1}, :f32, 910, 0.2)
+          q_head = host_const(1.0, :f32, {1, hq, t, 1})
+          q_noise = aperiodic_tensor({1, hq, t, d - 1}, :f32, 911, 0.2)
+
+          q = Nx.concatenate([q_head, q_noise], axis: 3) |> Nx.as_type(dtype)
+          k = Nx.concatenate([k_ramp, k_noise], axis: 3) |> Nx.as_type(dtype)
+          v = aperiodic_tensor({1, hkv, t, d}, dtype, 912, 0.5)
+
+          out_gpu = run_m4(fun, [q, k, v, pos0])
+
+          ref_args = [Nx.as_type(q, :f32), Nx.as_type(k, :f32), Nx.as_type(v, :f32), pos0]
+          out_ref = apply(DarkFlameMaster.compile(fun, tmpls(ref_args), device: :cpu), ref_args)
+          assert max_abs_diff(out_gpu, out_ref) <= tol
+        end
+
+        for {dtype, vmax} <- [{{:bf, 16}, 3.3895313892515355e38}, {{:f, 16}, 65_504.0}] do
+          q = host_const(0.0, dtype, {1, hq, 64, d})
+          k = host_const(0.0, dtype, {1, hkv, 128, d})
+          v = host_const(vmax, dtype, {1, hkv, 128, d})
+
+          out =
+            run_m4(fun, [q, k, v, s64(64)])
+            |> Nx.backend_copy(Nx.BinaryBackend)
+            |> Nx.as_type(:f32)
+
+          assert Nx.all(Nx.logical_not(Nx.is_nan(out))) |> Nx.to_number() == 1
+          assert Nx.all(Nx.logical_not(Nx.is_infinity(out))) |> Nx.to_number() == 1
+
+          max_rel =
+            Nx.divide(Nx.abs(Nx.subtract(out, vmax)), vmax)
+            |> Nx.reduce_max()
+            |> Nx.to_number()
+
+          assert max_rel <= 1.0e-2
+        end
+      end
+    end
+
+    @tag :gpu
     test "qkv_post_ex and flash_gqa unify symbolic-derived integer :pos and enforce capacity guards" do
       if metal4_enabled?() do
         dyn_pos_fun = fn q, k, v, kc, vc ->
