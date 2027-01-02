@@ -14,11 +14,12 @@ defmodule DarkFlameMaster.QuantizedWeight do
   """
 
   @enforce_keys [:packed, :scales, :shape, :bits, :group_size, :mode, :type]
-  defstruct [:packed, :scales, :biases, :shape, :bits, :group_size, :mode, :type]
+  defstruct [:packed, :scales, :biases, :shape, :bits, :group_size, :mode, :type, rotation: :none]
 
   @type bits :: 3 | 4 | 6 | 8
   @type group_size :: 32 | 64 | 128
   @type mode :: :affine | :symmetric | :mxfp4
+  @type rotation :: :none | :hadamard32
 
   @type t :: %__MODULE__{
           packed: Nx.Tensor.t(),
@@ -28,7 +29,8 @@ defmodule DarkFlameMaster.QuantizedWeight do
           bits: bits(),
           group_size: group_size(),
           mode: mode(),
-          type: Nx.Type.t()
+          type: Nx.Type.t(),
+          rotation: rotation()
         }
 end
 
@@ -65,7 +67,8 @@ defimpl Nx.Container, for: DarkFlameMaster.QuantizedWeight do
       bits: qw.bits,
       group_size: qw.group_size,
       mode: qw.mode,
-      type: qw.type
+      type: qw.type,
+      rotation: qw.rotation
     }
 
     pairs =
@@ -88,7 +91,8 @@ defimpl Nx.Container, for: DarkFlameMaster.QuantizedWeight do
       bits: meta.bits,
       group_size: meta.group_size,
       mode: meta.mode,
-      type: meta.type
+      type: meta.type,
+      rotation: Map.get(meta, :rotation, :none)
     }
   end
 end

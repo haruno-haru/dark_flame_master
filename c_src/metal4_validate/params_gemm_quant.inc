@@ -634,6 +634,36 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
             out_write_bytes[2] = dst_bytes;
             break;
         }
+        case M4_FAM_HADAMARD32: {
+            M4Hadamard32Params p;
+            memcpy(&p, cmd->params, sizeof(p));
+            if (tg_total != 128u || p.num_blocks == 0u ||
+                p.pad0 != 0u || p.pad1 != 0u || p.pad2 != 0u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t gx_need = dfm_m4_ceil_div_u64(p.num_blocks, 4u);
+            uint64_t gx_tot = 0u;
+            if (!dfm_m4_mul_u64(gx_need, 128u, &gx_tot) || gx_tot > UINT32_MAX ||
+                cmd->grid[0] != gx_need || cmd->grid[1] != 1u || cmd->grid[2] != 1u) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t req_bytes = 0u;
+            if (!dfm_m4_mul3_u64(p.num_blocks, 32u, eb, &req_bytes) ||
+                !dfm_m4_need_buf(&rargs[1], req_bytes, eb)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            if (meta->is_inplace) {
+                rmask |= (uint16_t)(1u << 1);
+                out_read_bytes[1] = req_bytes;
+            } else {
+                if (!dfm_m4_need_buf(&rargs[0], req_bytes, eb)) return DFM_M4_E_BOUNDS;
+                rmask |= (uint16_t)(1u << 0);
+                out_read_bytes[0] = req_bytes;
+            }
+            full_wmask |= (uint16_t)(1u << 1);
+            out_write_bytes[1] = req_bytes;
+            break;
+        }
         case M4_FAM_QUANT_GATHER_W4: {
             M4QuantGatherW4Params p;
             memcpy(&p, cmd->params, sizeof(p));

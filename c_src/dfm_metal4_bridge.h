@@ -17,8 +17,8 @@
 extern "C" {
 #endif
 
-#define DFM_M4_BRIDGE_ABI            29u
-#define DFM_M4_BASE_KERNEL_COUNT     319u
+#define DFM_M4_BRIDGE_ABI            30u
+#define DFM_M4_BASE_KERNEL_COUNT     325u
 #define DFM_M4_M41_KERNEL_BASE       290u
 #define DFM_M4_M41_KERNEL_END        319u
 #define DFM_M4_M41_KERNEL_COUNT      (DFM_M4_M41_KERNEL_END - DFM_M4_M41_KERNEL_BASE)
@@ -503,7 +503,15 @@ typedef enum {
     DFM_M4_K_QMM_W8G64_NAX_GMIX_BF16 = 346,
     DFM_M4_K_QMM_W8G64_NAX_GMIX_F16 = 347,
 
-    DFM_M4_KERNEL_COUNT = 348
+    /* Block-32 normalized Walsh-Hadamard transform (H_32 / sqrt(32)) */
+    DFM_M4_K_HADAMARD32_BF16 = 348,
+    DFM_M4_K_HADAMARD32_BF16_INPLACE = 349,
+    DFM_M4_K_HADAMARD32_F16 = 350,
+    DFM_M4_K_HADAMARD32_F16_INPLACE = 351,
+    DFM_M4_K_HADAMARD32_F32 = 352,
+    DFM_M4_K_HADAMARD32_F32_INPLACE = 353,
+
+    DFM_M4_KERNEL_COUNT = 354
 } DfmM4KernelId;
 
 typedef struct {

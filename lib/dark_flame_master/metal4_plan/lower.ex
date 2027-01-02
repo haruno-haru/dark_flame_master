@@ -1678,6 +1678,51 @@ defmodule DarkFlameMaster.Metal4Plan.Lower do
   end
 
   defp lower_builtin_stage(
+         :hadamard32,
+         %{},
+         st,
+         all_nodes,
+         _aliases,
+         _input_slots
+       ) do
+    with [in_id] <- st.inputs,
+         [out_id] <- st.outputs,
+         [] <- Map.get(st, :scalar_inputs, []),
+         [] <- Map.get(st.spec, :in_place, []) do
+      in_node = Map.fetch!(all_nodes, in_id)
+      out_node = Map.fetch!(all_nodes, out_id)
+
+      if in_node.type in @float_types and out_node.type == in_node.type and
+           out_node.shape == in_node.shape and tuple_size(in_node.shape) >= 1 do
+        dims = Tuple.to_list(in_node.shape)
+        k = List.last(dims)
+
+        if SymDim.static_int?(k) and rem(k, 32) == 0 do
+          rows = dims |> Enum.drop(-1) |> Enum.reduce(1, &SymDim.mul(&2, &1))
+          num_blocks = SymDim.mul(rows, div(k, 32))
+
+          {:ops,
+           [
+             {:hadamard32,
+              %{
+                in_id: in_id,
+                out_id: out_id,
+                type: in_node.type,
+                num_blocks: num_blocks
+              }}
+           ]}
+        else
+          :unsupported
+        end
+      else
+        :unsupported
+      end
+    else
+      _ -> :unsupported
+    end
+  end
+
+  defp lower_builtin_stage(
          :quant_gather_w4,
          %{group_size: group_size, mode: mode, zero_oob?: zero_oob?},
          st,

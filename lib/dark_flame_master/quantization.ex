@@ -49,7 +49,26 @@ defmodule DarkFlameMaster.Quantization do
   @valid_bits [3, 4, 6, 8]
   @valid_group_sizes [32, 64, 128]
   @valid_modes [:affine, :symmetric, :mxfp4]
+  @valid_rotations [:none, :hadamard32]
   @valid_float_types [{:f, 16}, {:bf, 16}, {:f, 32}]
+
+  @hadamard32_f32_bin (
+                        inv_sqrt32 = 1.0 / :math.sqrt(32.0)
+
+                        for i <- 0..31, j <- 0..31, into: <<>> do
+                          bits = Bitwise.band(i, j)
+
+                          parity =
+                            Bitwise.band(bits, 1) +
+                              Bitwise.band(Bitwise.bsr(bits, 1), 1) +
+                              Bitwise.band(Bitwise.bsr(bits, 2), 1) +
+                              Bitwise.band(Bitwise.bsr(bits, 3), 1) +
+                              Bitwise.band(Bitwise.bsr(bits, 4), 1)
+
+                          v = if rem(parity, 2) == 0, do: inv_sqrt32, else: -inv_sqrt32
+                          <<v::float-little-32>>
+                        end
+                      )
 
   defmodule Quantize do
     @moduledoc false
@@ -119,6 +138,8 @@ defmodule DarkFlameMaster.Quantization do
       `scales` is `{:u, 8}` and `biases` is `nil`), or `:symmetric` (default when `biases` is `nil`)
     * `:type` - logical floating-point type (`:f16`, `:bf16`, or `:f32`); defaults to
       `{:bf, 16}` for `:mxfp4` and `scales.type` for `:affine` / `:symmetric`
+    * `:rotation` - optional block-wise orthogonal transform applied to weights before
+      quantization (`:none` default, or `:hadamard32` for `:mxfp4` block-32 `H_32 / sqrt(32)`)
   """
   @spec new(Nx.Tensor.t(), Nx.Tensor.t(), Nx.Tensor.t() | nil, keyword()) :: QuantizedWeight.t()
   def new(%Nx.Tensor{} = packed, %Nx.Tensor{} = scales, biases \\ nil, opts \\ [])
@@ -138,15 +159,18 @@ defmodule DarkFlameMaster.Quantization do
         bits: 4,
         group_size: default_group_size,
         mode: default_mode,
-        type: nil
+        type: nil,
+        rotation: :none
       )
 
     bits = Keyword.fetch!(opts, :bits)
     group_size = Keyword.fetch!(opts, :group_size)
     mode = Keyword.fetch!(opts, :mode)
     opt_type = Keyword.fetch!(opts, :type)
+    rotation = Keyword.fetch!(opts, :rotation)
 
     validate_config!(bits, group_size, mode)
+    validate_rotation!(rotation, mode)
 
     if packed.type != {:u, 32} do
       raise ArgumentError,
@@ -253,8 +277,52 @@ defmodule DarkFlameMaster.Quantization do
       bits: bits,
       group_size: group_size,
       mode: mode,
-      type: qw_type
+      type: qw_type,
+      rotation: rotation
     }
+  end
+
+  @doc """
+  Applies the orthogonal block-32 normalized Walsh-Hadamard transform (`H_32 / sqrt(32)`)
+  along the last dimension of a floating-point tensor (`:f16`, `:bf16`, or `:f32`,
+  rank >= 1, last dimension divisible by `32`).
+
+  Since `H_32` is symmetric and self-inverse (`H_32 * H_32 = I_32`), calling `hadamard32/1`
+  twice is the identity transform up to floating-point rounding.
+
+  Works both eagerly outside `Nx.defn` and symbolically inside `Nx.defn` (including with
+  dynamic leading dimensions).
+  """
+  deftransform hadamard32(x) do
+    do_hadamard32(x)
+  end
+
+  @doc false
+  def do_hadamard32(%Nx.Tensor{} = x) do
+    if x.type not in @valid_float_types do
+      raise ArgumentError,
+            "Quantization.hadamard32/1 requires tensor of type :f16, :bf16, or :f32, got #{inspect(x.type)}"
+    end
+
+    rank = tuple_size(x.shape)
+
+    if rank < 1 do
+      raise ArgumentError,
+            "Quantization.hadamard32/1 requires tensor of rank >= 1, got shape #{inspect(x.shape)}"
+    end
+
+    k = elem(x.shape, rank - 1)
+
+    if rem(k, 32) != 0 do
+      raise ArgumentError,
+            "Quantization.hadamard32/1 requires last axis (#{k}) to be divisible by 32"
+    end
+
+    if match?(%Nx.Defn.Expr{}, x.data) do
+      hadamard32_traced(x)
+    else
+      hadamard32_eager(x)
+    end
   end
 
   @doc """
@@ -268,6 +336,8 @@ defmodule DarkFlameMaster.Quantization do
     * `:bits` - `3`, `4` (default), `6`, or `8`
     * `:group_size` - `32`, `64` (default; `32` for `:mxfp4`), or `128`
     * `:mode` - `:affine` (default), `:symmetric`, or `:mxfp4`
+    * `:rotation` - `:none` (default) or `:hadamard32` (for `:mxfp4`, applies block-32
+      orthogonal `H_32 / sqrt(32)` rotation before quantization to suppress intra-block outliers)
   """
   deftransform quantize(weight, opts \\ []) do
     do_quantize(weight, opts)
@@ -277,17 +347,27 @@ defmodule DarkFlameMaster.Quantization do
   def do_quantize(%Nx.Tensor{} = weight, opts) when is_list(opts) do
     inferred_mode = Keyword.get(opts, :mode, :affine)
     default_group_size = if inferred_mode == :mxfp4, do: 32, else: 64
-    opts = Keyword.validate!(opts, bits: 4, group_size: default_group_size, mode: :affine)
+
+    opts =
+      Keyword.validate!(opts,
+        bits: 4,
+        group_size: default_group_size,
+        mode: :affine,
+        rotation: :none
+      )
+
     bits = Keyword.fetch!(opts, :bits)
     group_size = Keyword.fetch!(opts, :group_size)
     mode = Keyword.fetch!(opts, :mode)
+    rotation = Keyword.fetch!(opts, :rotation)
     validate_config!(bits, group_size, mode)
+    validate_rotation!(rotation, mode)
     validate_weight_tensor!(weight, group_size)
 
     if match?(%Nx.Defn.Expr{}, weight.data) do
-      quantize_traced(weight, bits, group_size, mode)
+      quantize_traced(weight, bits, group_size, mode, rotation)
     else
-      quantize_eager(weight, bits, group_size, mode)
+      quantize_eager(weight, bits, group_size, mode, rotation)
     end
   end
 
@@ -531,14 +611,26 @@ defmodule DarkFlameMaster.Quantization do
 
   ## Traced Nx.block Builders
 
-  defp quantize_traced(weight, bits, group_size, mode) do
-    shape = weight.shape
+  defp hadamard32_traced(x) do
+    dims = Tuple.to_list(x.shape)
+
+    if Enum.any?(dims, &(&1 == 0)) do
+      x
+    else
+      out_tmpl = Nx.template(x.shape, x.type)
+      Builtin.invoke(:hadamard32, [x], out_tmpl, %{}, fallback: &hadamard32_fallback/1)
+    end
+  end
+
+  defp quantize_traced(weight, bits, group_size, mode, rotation) do
+    w_eff = if rotation == :hadamard32, do: hadamard32_traced(weight), else: weight
+    shape = w_eff.shape
     dims = Tuple.to_list(shape)
     leading = Enum.drop(dims, -1)
     k = List.last(dims)
     packed_shape = List.to_tuple(leading ++ [packed_words!(k, bits)])
     group_shape = List.to_tuple(leading ++ [div(k, group_size)])
-    out_type = weight.type
+    out_type = w_eff.type
 
     spec = %Quantize{bits: bits, group_size: group_size, mode: mode, out_type: out_type}
     packed_tmpl = Nx.template(packed_shape, {:u, 32})
@@ -550,7 +642,7 @@ defmodule DarkFlameMaster.Quantization do
         biases_tmpl = Nx.template(group_shape, out_type)
 
         {packed, scales, biases} =
-          Nx.block(spec, [weight], {packed_tmpl, scales_tmpl, biases_tmpl}, fn s, w ->
+          Nx.block(spec, [w_eff], {packed_tmpl, scales_tmpl, biases_tmpl}, fn s, w ->
             quantize_fallback_tuple(w, s.bits, s.group_size, s.mode, s.out_type)
           end)
 
@@ -562,12 +654,13 @@ defmodule DarkFlameMaster.Quantization do
           bits: bits,
           group_size: group_size,
           mode: :affine,
-          type: out_type
+          type: out_type,
+          rotation: rotation
         }
 
       mode when mode in [:symmetric, :mxfp4] ->
         {packed, scales} =
-          Nx.block(spec, [weight], {packed_tmpl, scales_tmpl}, fn s, w ->
+          Nx.block(spec, [w_eff], {packed_tmpl, scales_tmpl}, fn s, w ->
             quantize_fallback_tuple(w, s.bits, s.group_size, s.mode, s.out_type)
           end)
 
@@ -579,7 +672,8 @@ defmodule DarkFlameMaster.Quantization do
           bits: bits,
           group_size: group_size,
           mode: mode,
-          type: out_type
+          type: out_type,
+          rotation: rotation
         }
     end
   end
@@ -595,23 +689,27 @@ defmodule DarkFlameMaster.Quantization do
 
     out_tmpl = Nx.template(qw.shape, qw.type)
 
-    case qw.mode do
-      :affine ->
-        Nx.block(spec, [qw.packed, qw.scales, qw.biases], out_tmpl, fn s, p, sc, bi ->
-          dequantize_fallback(p, sc, bi, s.bits, s.group_size, s.mode, s.out_type, s.out_shape)
-        end)
+    deq =
+      case qw.mode do
+        :affine ->
+          Nx.block(spec, [qw.packed, qw.scales, qw.biases], out_tmpl, fn s, p, sc, bi ->
+            dequantize_fallback(p, sc, bi, s.bits, s.group_size, s.mode, s.out_type, s.out_shape)
+          end)
 
-      mode when mode in [:symmetric, :mxfp4] ->
-        Nx.block(spec, [qw.packed, qw.scales], out_tmpl, fn s, p, sc ->
-          dequantize_fallback(p, sc, nil, s.bits, s.group_size, s.mode, s.out_type, s.out_shape)
-        end)
-    end
+        mode when mode in [:symmetric, :mxfp4] ->
+          Nx.block(spec, [qw.packed, qw.scales], out_tmpl, fn s, p, sc ->
+            dequantize_fallback(p, sc, nil, s.bits, s.group_size, s.mode, s.out_type, s.out_shape)
+          end)
+      end
+
+    if qw.rotation == :hadamard32, do: hadamard32_traced(deq), else: deq
   end
 
   defp matmul_traced(x, %QuantizedWeight{} = qw, n, k) do
-    x_dims = Tuple.to_list(x.shape)
+    x_eff = if qw.rotation == :hadamard32, do: hadamard32_traced(x), else: x
+    x_dims = Tuple.to_list(x_eff.shape)
     out_shape = List.to_tuple(Enum.drop(x_dims, -1) ++ [n])
-    out_type = Nx.Type.merge(x.type, qw.type)
+    out_type = Nx.Type.merge(x_eff.type, qw.type)
     out_tmpl = Nx.template(out_shape, out_type)
 
     spec = %MatMul{
@@ -620,19 +718,19 @@ defmodule DarkFlameMaster.Quantization do
       mode: qw.mode,
       n: n,
       k: k,
-      x_type: x.type,
+      x_type: x_eff.type,
       scale_type: qw.scales.type,
       out_type: out_type
     }
 
     case qw.mode do
       :affine ->
-        Nx.block(spec, [x, qw.packed, qw.scales, qw.biases], out_tmpl, fn s, xv, p, sc, bi ->
+        Nx.block(spec, [x_eff, qw.packed, qw.scales, qw.biases], out_tmpl, fn s, xv, p, sc, bi ->
           matmul_fallback(xv, p, sc, bi, s)
         end)
 
       mode when mode in [:symmetric, :mxfp4] ->
-        Nx.block(spec, [x, qw.packed, qw.scales], out_tmpl, fn s, xv, p, sc ->
+        Nx.block(spec, [x_eff, qw.packed, qw.scales], out_tmpl, fn s, xv, p, sc ->
           matmul_fallback(xv, p, sc, nil, s)
         end)
     end
@@ -652,6 +750,8 @@ defmodule DarkFlameMaster.Quantization do
          m_lhs,
          sorted_indices
        ) do
+    x_eff = if qw.rotation == :hadamard32, do: hadamard32_traced(x), else: x
+
     rhs_eff =
       if rhs_indices.shape == idx_shape,
         do: rhs_indices,
@@ -665,7 +765,7 @@ defmodule DarkFlameMaster.Quantization do
       end
 
     out_shape = List.to_tuple(Tuple.to_list(idx_shape) ++ [n])
-    out_type = Nx.Type.merge(x.type, qw.type)
+    out_type = Nx.Type.merge(x_eff.type, qw.type)
     out_tmpl = Nx.template(out_shape, out_type)
 
     spec = %GatherMatMul{
@@ -679,7 +779,7 @@ defmodule DarkFlameMaster.Quantization do
       t_dim: t_dim,
       m_lhs: m_lhs,
       sorted_indices: sorted_indices,
-      x_type: x.type,
+      x_type: x_eff.type,
       scale_type: qw.scales.type,
       rhs_idx_type: rhs_eff.type,
       lhs_idx_type: if(lhs_eff, do: lhs_eff.type, else: nil),
@@ -690,7 +790,7 @@ defmodule DarkFlameMaster.Quantization do
       {:affine, nil} ->
         Nx.block(
           spec,
-          [x, qw.packed, qw.scales, rhs_eff, qw.biases],
+          [x_eff, qw.packed, qw.scales, rhs_eff, qw.biases],
           out_tmpl,
           fn s, xv, p, sc, ri, bi ->
             gather_matmul_fallback(xv, p, sc, bi, ri, nil, s)
@@ -700,7 +800,7 @@ defmodule DarkFlameMaster.Quantization do
       {mode, nil} when mode in [:symmetric, :mxfp4] ->
         Nx.block(
           spec,
-          [x, qw.packed, qw.scales, rhs_eff],
+          [x_eff, qw.packed, qw.scales, rhs_eff],
           out_tmpl,
           fn s, xv, p, sc, ri ->
             gather_matmul_fallback(xv, p, sc, nil, ri, nil, s)
@@ -710,7 +810,7 @@ defmodule DarkFlameMaster.Quantization do
       {:affine, %Nx.Tensor{} = li_t} ->
         Nx.block(
           spec,
-          [x, qw.packed, qw.scales, rhs_eff, qw.biases, li_t],
+          [x_eff, qw.packed, qw.scales, rhs_eff, qw.biases, li_t],
           out_tmpl,
           fn s, xv, p, sc, ri, bi, li ->
             gather_matmul_fallback(xv, p, sc, bi, ri, li, s)
@@ -720,7 +820,7 @@ defmodule DarkFlameMaster.Quantization do
       {mode, %Nx.Tensor{} = li_t} when mode in [:symmetric, :mxfp4] ->
         Nx.block(
           spec,
-          [x, qw.packed, qw.scales, rhs_eff, li_t],
+          [x_eff, qw.packed, qw.scales, rhs_eff, li_t],
           out_tmpl,
           fn s, xv, p, sc, ri, li ->
             gather_matmul_fallback(xv, p, sc, nil, ri, li, s)
@@ -731,8 +831,24 @@ defmodule DarkFlameMaster.Quantization do
 
   ## Eager Execution Helpers
 
-  defp quantize_eager(weight, bits, group_size, mode) do
-    q_opts = [bits: bits, group_size: group_size, mode: mode]
+  defp hadamard32_eager(x) do
+    case x.data do
+      %Backend{device: dev, device_id: dev_id} ->
+        Dynamic.jit_apply(&__MODULE__.__eager_hadamard32__/1, [x],
+          device: dev,
+          device_id: dev_id || 0
+        )
+
+      _other ->
+        hadamard32_fallback(x)
+    end
+  end
+
+  @doc false
+  def __eager_hadamard32__(x), do: hadamard32_traced(x)
+
+  defp quantize_eager(weight, bits, group_size, mode, rotation) do
+    q_opts = [bits: bits, group_size: group_size, mode: mode, rotation: rotation]
 
     case weight.data do
       %Backend{device: dev, device_id: dev_id} ->
@@ -748,11 +864,11 @@ defmodule DarkFlameMaster.Quantization do
             output_backend: Nx.BinaryBackend
           )
         else
-          quantize_fallback_struct(weight, bits, group_size, mode)
+          quantize_fallback_struct(weight, bits, group_size, mode, rotation)
         end
 
       _other ->
-        quantize_fallback_struct(weight, bits, group_size, mode)
+        quantize_fallback_struct(weight, bits, group_size, mode, rotation)
     end
   end
 
@@ -773,6 +889,23 @@ defmodule DarkFlameMaster.Quantization do
             output_backend: Nx.BinaryBackend
           )
         else
+          deq =
+            dequantize_fallback(
+              qw.packed,
+              qw.scales,
+              qw.biases,
+              qw.bits,
+              qw.group_size,
+              qw.mode,
+              qw.type,
+              qw.shape
+            )
+
+          if qw.rotation == :hadamard32, do: hadamard32_fallback(deq), else: deq
+        end
+
+      _other ->
+        deq =
           dequantize_fallback(
             qw.packed,
             qw.scales,
@@ -783,19 +916,8 @@ defmodule DarkFlameMaster.Quantization do
             qw.type,
             qw.shape
           )
-        end
 
-      _other ->
-        dequantize_fallback(
-          qw.packed,
-          qw.scales,
-          qw.biases,
-          qw.bits,
-          qw.group_size,
-          qw.mode,
-          qw.type,
-          qw.shape
-        )
+        if qw.rotation == :hadamard32, do: hadamard32_fallback(deq), else: deq
     end
   end
 
@@ -832,18 +954,20 @@ defmodule DarkFlameMaster.Quantization do
         Dynamic.jit_apply(&__MODULE__.__eager_matmul__/2, [x, qw], device: dev, device_id: did)
 
       :fallback ->
+        x_eff = if qw.rotation == :hadamard32, do: hadamard32_fallback(x), else: x
+
         spec = %MatMul{
           bits: qw.bits,
           group_size: qw.group_size,
           mode: qw.mode,
           n: n,
           k: k,
-          x_type: x.type,
+          x_type: x_eff.type,
           scale_type: qw.scales.type,
-          out_type: Nx.Type.merge(x.type, qw.type)
+          out_type: Nx.Type.merge(x_eff.type, qw.type)
         }
 
-        matmul_fallback(x, qw.packed, qw.scales, qw.biases, spec)
+        matmul_fallback(x_eff, qw.packed, qw.scales, qw.biases, spec)
     end
   end
 
@@ -853,7 +977,8 @@ defmodule DarkFlameMaster.Quantization do
       w,
       Keyword.fetch!(opts, :bits),
       Keyword.fetch!(opts, :group_size),
-      Keyword.fetch!(opts, :mode)
+      Keyword.fetch!(opts, :mode),
+      Keyword.get(opts, :rotation, :none)
     )
   end
 
@@ -929,6 +1054,8 @@ defmodule DarkFlameMaster.Quantization do
         end
 
       :fallback ->
+        x_eff = if qw.rotation == :hadamard32, do: hadamard32_fallback(x), else: x
+
         rhs_eff =
           if rhs_indices.shape == idx_shape,
             do: rhs_indices,
@@ -952,14 +1079,14 @@ defmodule DarkFlameMaster.Quantization do
           t_dim: t_dim,
           m_lhs: m_lhs,
           sorted_indices: sorted_indices,
-          x_type: x.type,
+          x_type: x_eff.type,
           scale_type: qw.scales.type,
           rhs_idx_type: rhs_eff.type,
           lhs_idx_type: if(lhs_eff, do: lhs_eff.type, else: nil),
-          out_type: Nx.Type.merge(x.type, qw.type)
+          out_type: Nx.Type.merge(x_eff.type, qw.type)
         }
 
-        gather_matmul_fallback(x, qw.packed, qw.scales, qw.biases, rhs_eff, lhs_eff, spec)
+        gather_matmul_fallback(x_eff, qw.packed, qw.scales, qw.biases, rhs_eff, lhs_eff, spec)
     end
   end
 
@@ -975,8 +1102,30 @@ defmodule DarkFlameMaster.Quantization do
 
   ## Portable Pure-Nx Fallbacks (Exact Mathematical Reference)
 
-  defp quantize_fallback_struct(weight, bits, group_size, mode) do
-    case quantize_fallback_tuple(weight, bits, group_size, mode, weight.type) do
+  defp hadamard32_fallback(x) do
+    dims = Tuple.to_list(x.shape)
+    k = List.last(dims)
+    leading = Enum.drop(dims, -1)
+
+    if k == 0 or Enum.any?(leading, &(&1 == 0)) do
+      x
+    else
+      num_groups = div(k, 32)
+      h32 = Nx.from_binary(@hadamard32_f32_bin, :f32) |> Nx.reshape({32, 32})
+
+      x
+      |> Nx.as_type(:f32)
+      |> Nx.reshape(List.to_tuple(leading ++ [num_groups, 32]))
+      |> Nx.dot([-1], h32, [1])
+      |> Nx.reshape(x.shape)
+      |> Nx.as_type(x.type)
+    end
+  end
+
+  defp quantize_fallback_struct(weight, bits, group_size, mode, rotation) do
+    w_eff = if rotation == :hadamard32, do: hadamard32_fallback(weight), else: weight
+
+    case quantize_fallback_tuple(w_eff, bits, group_size, mode, w_eff.type) do
       {packed, scales, biases} ->
         %QuantizedWeight{
           packed: packed,
@@ -986,7 +1135,8 @@ defmodule DarkFlameMaster.Quantization do
           bits: bits,
           group_size: group_size,
           mode: :affine,
-          type: weight.type
+          type: weight.type,
+          rotation: rotation
         }
 
       {packed, scales} ->
@@ -998,7 +1148,8 @@ defmodule DarkFlameMaster.Quantization do
           bits: bits,
           group_size: group_size,
           mode: mode,
-          type: weight.type
+          type: weight.type,
+          rotation: rotation
         }
     end
   end
@@ -2157,6 +2308,18 @@ defmodule DarkFlameMaster.Quantization do
     end
   end
 
+  defp validate_rotation!(rotation, mode) do
+    unless rotation in @valid_rotations do
+      raise ArgumentError,
+            "Quantization :rotation must be :none or :hadamard32, got #{inspect(rotation)}"
+    end
+
+    if rotation == :hadamard32 and mode != :mxfp4 do
+      raise ArgumentError,
+            "Quantization rotation: :hadamard32 is only supported for :mxfp4 mode, got #{inspect(mode)}"
+    end
+  end
+
   defp validate_weight_tensor!(%Nx.Tensor{} = weight, group_size) do
     if weight.type not in @valid_float_types do
       raise ArgumentError,
@@ -2180,6 +2343,7 @@ defmodule DarkFlameMaster.Quantization do
 
   defp validate_quantized_weight!(%QuantizedWeight{} = qw) do
     validate_config!(qw.bits, qw.group_size, qw.mode)
+    validate_rotation!(qw.rotation, qw.mode)
 
     unless is_struct(qw.packed, Nx.Tensor) and qw.packed.type == {:u, 32} do
       raise ArgumentError, "QuantizedWeight :packed must be a {:u, 32} tensor"

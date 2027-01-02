@@ -561,3 +561,61 @@ kernel void dfm_m4_quant_dequant_mxfp4_##SFX(                                   
 DEFINE_QUANT_DEQUANT_MXFP4(bf16, bfloat)
 DEFINE_QUANT_DEQUANT_MXFP4(f16,  half)
 DEFINE_QUANT_DEQUANT_MXFP4(f32,  float)
+
+/* =========================================================================
+ * Block-32 Normalized Walsh-Hadamard Transform (H_32 / sqrt(32))
+ * 5-stage register-only simd_shuffle_xor butterfly (0 B threadgroup memory).
+ * ========================================================================= */
+
+static inline float dfm_hadamard32_lane(float v, uint lid) {
+    float p;
+    p = simd_shuffle_xor(v, 1u);  v = ((lid & 1u)  == 0u) ? (v + p) : (p - v);
+    p = simd_shuffle_xor(v, 2u);  v = ((lid & 2u)  == 0u) ? (v + p) : (p - v);
+    p = simd_shuffle_xor(v, 4u);  v = ((lid & 4u)  == 0u) ? (v + p) : (p - v);
+    p = simd_shuffle_xor(v, 8u);  v = ((lid & 8u)  == 0u) ? (v + p) : (p - v);
+    p = simd_shuffle_xor(v, 16u); v = ((lid & 16u) == 0u) ? (v + p) : (p - v);
+    return v * 0.1767766952966368811f;
+}
+
+template <typename T, bool INPLACE>
+static inline void dfm_hadamard32_impl(
+    const device T *x,
+    device T *out,
+    constant Hadamard32Params &p,
+    uint tgid_x,
+    uint sid,
+    uint lid
+) {
+    uint blk = tgid_x * 4u + sid;
+    if (blk >= p.num_blocks) return;
+    ulong idx = (ulong(blk) << 5) + lid;
+    float v = INPLACE ? float(out[idx]) : float(x[idx]);
+    v = dfm_hadamard32_lane(v, lid);
+    out[idx] = T(v);
+}
+
+#define DEFINE_HADAMARD32_PAIR(SFX, T)                                                    \
+kernel void dfm_m4_hadamard32_##SFX(                                                      \
+    const device T *x [[buffer(0)]],                                                      \
+    device T *out [[buffer(1)]],                                                          \
+    constant Hadamard32Params &p [[buffer(2)]],                                           \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    dfm_hadamard32_impl<T, false>(x, out, p, tgid_x, sid, lid);                           \
+}                                                                                         \
+kernel void dfm_m4_hadamard32_##SFX##_inplace(                                            \
+    const device T *x [[buffer(0)]],                                                      \
+    device T *out [[buffer(1)]],                                                          \
+    constant Hadamard32Params &p [[buffer(2)]],                                           \
+    uint tgid_x [[threadgroup_position_in_grid]],                                         \
+    uint sid [[simdgroup_index_in_threadgroup]],                                          \
+    uint lid [[thread_index_in_simdgroup]]                                                \
+) {                                                                                       \
+    dfm_hadamard32_impl<T, true>(x, out, p, tgid_x, sid, lid);                            \
+}
+
+DEFINE_HADAMARD32_PAIR(bf16, bfloat)
+DEFINE_HADAMARD32_PAIR(f16,  half)
+DEFINE_HADAMARD32_PAIR(f32,  float)

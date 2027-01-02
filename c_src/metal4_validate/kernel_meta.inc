@@ -93,6 +93,7 @@ typedef enum {
     M4_FAM_GDN_PRECOMPUTE,
     M4_FAM_GDN_SCAN,
     M4_FAM_QMM_NAX_GMIX,
+    M4_FAM_HADAMARD32,
     M4_FAM_COUNT
 } M4KernelFamily;
 
@@ -1249,6 +1250,24 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.write_mask = (uint16_t)(1u << 5);
             m.aux0 = (kid >= DFM_M4_K_QMM_W8G64_NAX_GMIX_BF16) ? 8u : 4u;
             return m;
+        case DFM_M4_K_HADAMARD32_BF16:
+        case DFM_M4_K_HADAMARD32_BF16_INPLACE:
+        case DFM_M4_K_HADAMARD32_F16:
+        case DFM_M4_K_HADAMARD32_F16_INPLACE:
+        case DFM_M4_K_HADAMARD32_F32:
+        case DFM_M4_K_HADAMARD32_F32_INPLACE: {
+            uint16_t off = (uint16_t)(kid - DFM_M4_K_HADAMARD32_BF16);
+            m.family = M4_FAM_HADAMARD32;
+            m.nargs = 2u;
+            m.params_len = sizeof(M4Hadamard32Params);
+            m.elem_bytes = (off >= 4u) ? 4u : 2u;
+            m.is_inplace = (uint8_t)(off & 1u);
+            m.inplace_partner = m.is_inplace ? 0xFFFFu : (uint16_t)(kid + 1u);
+            m.alias_a = 0u;
+            m.alias_b = 1u;
+            m.write_mask = (uint16_t)(1u << 1);
+            return m;
+        }
         default:
             return m;
     }

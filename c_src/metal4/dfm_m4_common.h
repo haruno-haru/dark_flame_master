@@ -786,6 +786,13 @@ struct QmmNaxGmixParams {
     uint pad0;
 };
 
+struct Hadamard32Params {
+    uint num_blocks;      /* total 32-element blocks (> 0) */
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
 
 /* =========================================================================
  * Exact-F32 Quantized Unpack Helpers (zero BF16(z - 128*s) cancellation)

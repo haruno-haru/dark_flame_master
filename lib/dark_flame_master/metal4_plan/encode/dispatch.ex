@@ -25,6 +25,7 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.Dispatch do
              :qmm_nax_gmix,
              :quant_dequant,
              :quant_dequant_mxfp4,
+             :hadamard32,
              :gemm,
              :gemm_mixed,
              :gemm_v2,

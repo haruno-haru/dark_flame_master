@@ -9,11 +9,11 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro plan_magic, do: @plan_magic
   @plan_abi 2
   defmacro plan_abi, do: @plan_abi
-  @bridge_abi 29
+  @bridge_abi 30
   defmacro bridge_abi, do: @bridge_abi
-  @kernel_count 348
+  @kernel_count 354
   defmacro kernel_count, do: @kernel_count
-  @base_kernel_count 319
+  @base_kernel_count 325
   defmacro base_kernel_count, do: @base_kernel_count
   @m41_kernel_base 290
   defmacro m41_kernel_base, do: @m41_kernel_base
@@ -783,6 +783,18 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro k_qmm_w8g64_nax_gmix_bf16, do: @k_qmm_w8g64_nax_gmix_bf16
   @k_qmm_w8g64_nax_gmix_f16 347
   defmacro k_qmm_w8g64_nax_gmix_f16, do: @k_qmm_w8g64_nax_gmix_f16
+  @k_hadamard32_bf16 348
+  defmacro k_hadamard32_bf16, do: @k_hadamard32_bf16
+  @k_hadamard32_bf16_inplace 349
+  defmacro k_hadamard32_bf16_inplace, do: @k_hadamard32_bf16_inplace
+  @k_hadamard32_f16 350
+  defmacro k_hadamard32_f16, do: @k_hadamard32_f16
+  @k_hadamard32_f16_inplace 351
+  defmacro k_hadamard32_f16_inplace, do: @k_hadamard32_f16_inplace
+  @k_hadamard32_f32 352
+  defmacro k_hadamard32_f32, do: @k_hadamard32_f32
+  @k_hadamard32_f32_inplace 353
+  defmacro k_hadamard32_f32_inplace, do: @k_hadamard32_f32_inplace
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>

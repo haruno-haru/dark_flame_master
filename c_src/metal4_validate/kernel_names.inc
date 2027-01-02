@@ -434,7 +434,15 @@ static const char *const kKernelNames[] = {
     "dfm_m4_qmm_w4g64_nax_gmix_bf16",
     "dfm_m4_qmm_w4g64_nax_gmix_f16",
     "dfm_m4_qmm_w8g64_nax_gmix_bf16",
-    "dfm_m4_qmm_w8g64_nax_gmix_f16"
+    "dfm_m4_qmm_w8g64_nax_gmix_f16",
+
+    /* 348..353: Block-32 normalized Walsh-Hadamard transform (H_32 / sqrt(32)) */
+    "dfm_m4_hadamard32_bf16",
+    "dfm_m4_hadamard32_bf16_inplace",
+    "dfm_m4_hadamard32_f16",
+    "dfm_m4_hadamard32_f16_inplace",
+    "dfm_m4_hadamard32_f32",
+    "dfm_m4_hadamard32_f32_inplace"
 };
 
 _Static_assert(
@@ -699,6 +707,10 @@ typedef struct {
     uint32_t M, D, K, G, has_bias, flags, out_div_bits, pad0;
 } M4QmmNaxGmixParams;
 
+typedef struct {
+    uint32_t num_blocks, pad0, pad1, pad2;
+} M4Hadamard32Params;
+
 _Static_assert(sizeof(M4QmmParams) == 32, "M4QmmParams size mismatch");
 _Static_assert(sizeof(M4GemmParams) == 32, "M4GemmParams size mismatch");
 _Static_assert(sizeof(M4GemmV2Params) == 48, "M4GemmV2Params size mismatch");
@@ -753,3 +765,4 @@ _Static_assert(sizeof(M4TopKRadixParams) == 48, "M4TopKRadixParams size mismatch
 _Static_assert(sizeof(M4PrefaultPagesParams) == 16, "M4PrefaultPagesParams size mismatch");
 _Static_assert(sizeof(M4Q2ShortlistParams) == 32, "M4Q2ShortlistParams size mismatch");
 _Static_assert(sizeof(M4QmmNaxGmixParams) == 32, "M4QmmNaxGmixParams size mismatch");
+_Static_assert(sizeof(M4Hadamard32Params) == 16, "M4Hadamard32Params size mismatch");

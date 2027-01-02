@@ -126,7 +126,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
       assert Map.fetch!(c_defs, "DFM_M4_JIT_F_IDX32") == 2
     end
 
-    test "C header wire structs and 54 bridge/shader POD parameter structs match _Static_assert layouts" do
+    test "C header wire structs and 55 bridge/shader POD parameter structs match _Static_assert layouts" do
       h_src = File.read!(@bridge_h)
       m_src = File.read!(@bridge_validate)
       metal_src = File.read!(@metal_common)
@@ -217,7 +217,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
       assert cnt_size == 152
 
       m_asserts = parse_static_assert_sizes(m_src)
-      assert map_size(m_asserts) == 54
+      assert map_size(m_asserts) == 55
 
       m_structs = parse_typedef_structs(m_src)
 
@@ -230,7 +230,7 @@ defmodule DarkFlameMaster.Metal4AbiParityTest do
       assert m_param_struct_names == Enum.sort(Map.keys(m_asserts))
 
       metal_structs = parse_metal_structs(metal_src)
-      assert map_size(metal_structs) == 54
+      assert map_size(metal_structs) == 55
       max_params = Map.fetch!(c_defs, "DFM_M4_MAX_PARAMS")
 
       for {m_name, expected_size} <- Enum.sort(m_asserts) do

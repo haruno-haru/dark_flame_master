@@ -584,6 +584,46 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
     end
   end
 
+  def encode_op({:hadamard32, s}, ctx) do
+    num_blocks = eval_dim(s.num_blocks, ctx.dims)
+
+    if num_blocks <= 0 do
+      []
+    else
+      {kid, kid_inpl} =
+        case s.type do
+          {:bf, 16} -> {k_hadamard32_bf16(), k_hadamard32_bf16_inplace()}
+          {:f, 16} -> {k_hadamard32_f16(), k_hadamard32_f16_inplace()}
+          {:f, 32} -> {k_hadamard32_f32(), k_hadamard32_f32_inplace()}
+        end
+
+      gx = ceil_div(num_blocks, 4)
+
+      args = [
+        resolve_buf(s.in_id, arg_read(), ctx),
+        resolve_buf(s.out_id, arg_rw(), ctx)
+      ]
+
+      params =
+        <<u32!(num_blocks)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+          0::unsigned-little-32>>
+
+      [
+        pack_cmd(
+          kid,
+          kid_inpl,
+          0,
+          1,
+          flag_null_alias_a_on_inpl(),
+          {gx, 1, 1},
+          {128, 1, 1},
+          args,
+          params
+        )
+      ]
+    end
+  end
+
   def encode_op({:quant_dequant, s}, ctx) do
     rows = eval_dim(s.rows, ctx.dims)
     k = eval_dim(s.k, ctx.dims)
