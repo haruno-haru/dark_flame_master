@@ -871,7 +871,8 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.ExpertOffload do
 
   defp compile_single_layer(
          lt,
-         {attn_hc, attn_w, mlp_hc, {:offloaded_moe, router_w, %{spec_sig: spec_sig}, shared_w}},
+         {_attn_hc, _attn_w, _mlp_hc, {:offloaded_moe, _router_w, %{spec_sig: spec_sig}, _shared_w}} =
+           lw,
          seq,
          t_eff,
          ro_st,
@@ -881,164 +882,30 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.ExpertOffload do
          compile_opts,
          kernels
        ) do
-    d = Keyword.fetch!(b_opts, :hidden_size)
-    hc_dim = Keyword.fetch!(b_opts, :hc_count) * d
-    hc_lowrank = Keyword.fetch!(b_opts, :hc_lowrank)
-    hc_count = Keyword.fetch!(b_opts, :hc_count)
-    top_k = Keyword.fetch!(b_opts, :num_experts_per_tok)
-    last_only? = Keyword.get(b_opts, :last_token_only?, false)
-
-    h_in_tmpl = Nx.template({1, seq, hc_dim}, :bf16)
-    h1_tmpl = Nx.template({1, t_eff, hc_dim}, :bf16)
-    x_mlp_tmpl = Nx.template({1, t_eff, d}, :bf16)
-    inj_mlp_tmpl = Nx.template({1, t_eff, hc_lowrank + hc_count}, :bf16)
-    pos_tmpl = Nx.template({}, :s64)
-    local_idx_tmpl = Nx.template({t_eff, top_k}, :s32)
-    wts_tmpl = Nx.template({t_eff, top_k}, :f32)
-    down_res_tmpl = Nx.template({t_eff, top_k, d}, :bf16)
-    sh_gated_tmpl = Nx.template({t_eff, d}, :bf16)
-
-    attn_router_w_tmpl = Nx.to_template({attn_hc, attn_w, mlp_hc, router_w})
-    shared_w_tmpl = Nx.to_template(shared_w)
     pool = Map.fetch!(slots_by_sig, spec_sig)
-    [sg, su, sd] = ExpertSlots.slot_weights(pool, 0)
-    sg_tmpl = Nx.to_template(sg)
-    su_tmpl = Nx.to_template(su)
-    sd_tmpl = Nx.to_template(sd)
+    slot_weights = ExpertSlots.slot_weights(pool, 0)
 
-    attn_router_fun = build_attn_router_fun(lt, kernels, b_opts, qsa_opts, last_only?)
-
-    attn_router_fn =
-      case lt do
-        :linear_attention ->
-          DarkFlameMaster.compile(
-            attn_router_fun,
-            [h_in_tmpl, ro_st.gdn_conv, ro_st.gdn_rec, attn_router_w_tmpl],
-            compile_opts
-          )
-
-        :full_attention ->
-          DarkFlameMaster.compile(
-            attn_router_fun,
-            [
-              h_in_tmpl,
-              ro_st.qsa_kv,
-              ro_st.qsa_kv,
-              ro_st.idx_k,
-              ro_st.idx_k,
-              pos_tmpl,
-              attn_router_w_tmpl
-            ],
-            compile_opts
-          )
-      end
-
-    all_resident_fn =
-      DarkFlameMaster.compile(
-        fn h1, xm, im, l_all, wts, g_qw, u_qw, d_qw, sw ->
-          moe_all_resident_combine(h1, xm, im, l_all, wts, g_qw, u_qw, d_qw, sw, b_opts)
-        end,
-        [
-          h1_tmpl,
-          x_mlp_tmpl,
-          inj_mlp_tmpl,
-          local_idx_tmpl,
-          wts_tmpl,
-          sg_tmpl,
-          su_tmpl,
-          sd_tmpl,
-          shared_w_tmpl
-        ],
-        compile_opts
+    specs =
+      offloaded_layer_subplan_specs(
+        lt,
+        lw,
+        seq,
+        t_eff,
+        ro_st,
+        b_opts,
+        qsa_opts,
+        slot_weights,
+        kernels
       )
 
-    shared_only_fn =
-      DarkFlameMaster.compile(
-        fn xm, sw -> moe_shared_only(xm, sw, b_opts) end,
-        [x_mlp_tmpl, shared_w_tmpl],
-        compile_opts
-      )
+    compiled =
+      specs
+      |> Map.new(fn {_subplan_key, fn_key, _audit_name, fun, templates} ->
+        {fn_key, DarkFlameMaster.compile(fun, templates, compile_opts)}
+      end)
+      |> Map.put(:spec_sig, spec_sig)
 
-    cold_from_shared_fn =
-      DarkFlameMaster.compile(
-        fn h1, xm, im, sh_g, l_miss, wts, g_qw, u_qw, d_qw ->
-          moe_cold_from_shared_combine(h1, xm, im, sh_g, l_miss, wts, g_qw, u_qw, d_qw, b_opts)
-        end,
-        [
-          h1_tmpl,
-          x_mlp_tmpl,
-          inj_mlp_tmpl,
-          sh_gated_tmpl,
-          local_idx_tmpl,
-          wts_tmpl,
-          sg_tmpl,
-          su_tmpl,
-          sd_tmpl
-        ],
-        compile_opts
-      )
-
-    resident_and_shared_fn =
-      DarkFlameMaster.compile(
-        fn xm, l_res, g_qw, u_qw, d_qw, sw ->
-          moe_resident_and_shared(xm, l_res, g_qw, u_qw, d_qw, sw, b_opts)
-        end,
-        [x_mlp_tmpl, local_idx_tmpl, sg_tmpl, su_tmpl, sd_tmpl, shared_w_tmpl],
-        compile_opts
-      )
-
-    cold_merge_combine_fn =
-      DarkFlameMaster.compile(
-        fn h1, xm, im, d_res, sh_g, l_res, l_miss, wts, g_qw, u_qw, d_qw ->
-          moe_cold_merge_combine(
-            h1,
-            xm,
-            im,
-            d_res,
-            sh_g,
-            l_res,
-            l_miss,
-            wts,
-            g_qw,
-            u_qw,
-            d_qw,
-            b_opts
-          )
-        end,
-        [
-          h1_tmpl,
-          x_mlp_tmpl,
-          inj_mlp_tmpl,
-          down_res_tmpl,
-          sh_gated_tmpl,
-          local_idx_tmpl,
-          local_idx_tmpl,
-          wts_tmpl,
-          sg_tmpl,
-          su_tmpl,
-          sd_tmpl
-        ],
-        compile_opts
-      )
-
-    shared_inject_fn =
-      DarkFlameMaster.compile(
-        fn h1, xm, im, sw -> moe_shared_inject(h1, xm, im, sw, b_opts) end,
-        [h1_tmpl, x_mlp_tmpl, inj_mlp_tmpl, shared_w_tmpl],
-        compile_opts
-      )
-
-    {:offloaded,
-     %{
-       spec_sig: spec_sig,
-       attn_router_fn: attn_router_fn,
-       all_resident_fn: all_resident_fn,
-       shared_only_fn: shared_only_fn,
-       cold_from_shared_fn: cold_from_shared_fn,
-       resident_and_shared_fn: resident_and_shared_fn,
-       cold_merge_combine_fn: cold_merge_combine_fn,
-       shared_inject_fn: shared_inject_fn
-     }}
+    {:offloaded, compiled}
   end
 
   defp compile_single_layer(
@@ -1116,6 +983,135 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.ExpertOffload do
     {:resident, fun}
   end
 
+  defp offloaded_layer_subplan_specs(
+         lt,
+         {attn_hc, attn_w, mlp_hc, {:offloaded_moe, router_w, _meta, shared_w}},
+         seq,
+         t_eff,
+         ro_st,
+         b_opts,
+         qsa_opts,
+         [sg, su, sd],
+         kernels
+       ) do
+    d = Keyword.fetch!(b_opts, :hidden_size)
+    hc_count = Keyword.fetch!(b_opts, :hc_count)
+    hc_dim = hc_count * d
+    hc_lowrank = Keyword.fetch!(b_opts, :hc_lowrank)
+    top_k = Keyword.fetch!(b_opts, :num_experts_per_tok)
+    last_only? = Keyword.get(b_opts, :last_token_only?, false)
+
+    h_in_tmpl = Nx.template({1, seq, hc_dim}, :bf16)
+    h1_tmpl = Nx.template({1, t_eff, hc_dim}, :bf16)
+    x_mlp_tmpl = Nx.template({1, t_eff, d}, :bf16)
+    inj_mlp_tmpl = Nx.template({1, t_eff, hc_lowrank + hc_count}, :bf16)
+    pos_tmpl = Nx.template({}, :s64)
+    local_idx_tmpl = Nx.template({t_eff, top_k}, :s32)
+    wts_tmpl = Nx.template({t_eff, top_k}, :f32)
+    down_res_tmpl = Nx.template({t_eff, top_k, d}, :bf16)
+    sh_gated_tmpl = Nx.template({t_eff, d}, :bf16)
+
+    attn_router_w_tmpl = Nx.to_template({attn_hc, attn_w, mlp_hc, router_w})
+    shared_w_tmpl = Nx.to_template(shared_w)
+    sg_tmpl = Nx.to_template(sg)
+    su_tmpl = Nx.to_template(su)
+    sd_tmpl = Nx.to_template(sd)
+
+    attn_router_fun = build_attn_router_fun(lt, kernels, b_opts, qsa_opts, last_only?)
+
+    {attn_audit_name, attn_router_tmpls} =
+      case lt do
+        :linear_attention ->
+          {:deltanet_offload_attn_router,
+           [h_in_tmpl, ro_st.gdn_conv, ro_st.gdn_rec, attn_router_w_tmpl]}
+
+        :full_attention ->
+          {:qsa_offload_attn_router,
+           [
+             h_in_tmpl,
+             ro_st.qsa_kv,
+             ro_st.qsa_kv,
+             ro_st.idx_k,
+             ro_st.idx_k,
+             pos_tmpl,
+             attn_router_w_tmpl
+           ]}
+      end
+
+    [
+      {:attn_router, :attn_router_fn, attn_audit_name, attn_router_fun, attn_router_tmpls},
+      {:all_resident, :all_resident_fn, :moe_offload_all_resident,
+       fn h1, xm, im, l_all, wts, g_qw, u_qw, d_qw, sw ->
+         moe_all_resident_combine(h1, xm, im, l_all, wts, g_qw, u_qw, d_qw, sw, b_opts)
+       end,
+       [
+         h1_tmpl,
+         x_mlp_tmpl,
+         inj_mlp_tmpl,
+         local_idx_tmpl,
+         wts_tmpl,
+         sg_tmpl,
+         su_tmpl,
+         sd_tmpl,
+         shared_w_tmpl
+       ]},
+      {:shared_only, :shared_only_fn, :moe_offload_shared_only,
+       fn xm, sw -> moe_shared_only(xm, sw, b_opts) end, [x_mlp_tmpl, shared_w_tmpl]},
+      {:cold_from_shared_combine, :cold_from_shared_fn, :moe_offload_cold_from_shared_combine,
+       fn h1, xm, im, sh_g, l_miss, wts, g_qw, u_qw, d_qw ->
+         moe_cold_from_shared_combine(h1, xm, im, sh_g, l_miss, wts, g_qw, u_qw, d_qw, b_opts)
+       end,
+       [
+         h1_tmpl,
+         x_mlp_tmpl,
+         inj_mlp_tmpl,
+         sh_gated_tmpl,
+         local_idx_tmpl,
+         wts_tmpl,
+         sg_tmpl,
+         su_tmpl,
+         sd_tmpl
+       ]},
+      {:resident_and_shared, :resident_and_shared_fn, :moe_offload_resident_and_shared,
+       fn xm, l_res, g_qw, u_qw, d_qw, sw ->
+         moe_resident_and_shared(xm, l_res, g_qw, u_qw, d_qw, sw, b_opts)
+       end, [x_mlp_tmpl, local_idx_tmpl, sg_tmpl, su_tmpl, sd_tmpl, shared_w_tmpl]},
+      {:cold_merge_combine, :cold_merge_combine_fn, :moe_offload_cold_merge_combine,
+       fn h1, xm, im, d_res, sh_g, l_res, l_miss, wts, g_qw, u_qw, d_qw ->
+         moe_cold_merge_combine(
+           h1,
+           xm,
+           im,
+           d_res,
+           sh_g,
+           l_res,
+           l_miss,
+           wts,
+           g_qw,
+           u_qw,
+           d_qw,
+           b_opts
+         )
+       end,
+       [
+         h1_tmpl,
+         x_mlp_tmpl,
+         inj_mlp_tmpl,
+         down_res_tmpl,
+         sh_gated_tmpl,
+         local_idx_tmpl,
+         local_idx_tmpl,
+         wts_tmpl,
+         sg_tmpl,
+         su_tmpl,
+         sd_tmpl
+       ]},
+      {:shared_inject, :shared_inject_fn, :moe_offload_shared_inject,
+       fn h1, xm, im, sw -> moe_shared_inject(h1, xm, im, sw, b_opts) end,
+       [h1_tmpl, x_mlp_tmpl, inj_mlp_tmpl, shared_w_tmpl]}
+    ]
+  end
+
   defp build_attn_router_fun(:linear_attention, kernels, b_opts, _qsa_opts, last_only?) do
     fn h, cs, rs, {ahc, gw, mhc, rw} ->
       {x_attn, inj_attn} = kernels.hc_combine.(h, ahc, b_opts)
@@ -1162,121 +1158,42 @@ defmodule DarkFlameMaster.Benchmarks.LLM.Qwen4.ExpertOffload do
 
   @doc false
   def audit_layer_variant(lt, lw, cfg, max_seq, device_id, compile_plan, kernels) do
-    {attn_hc, attn_w, mlp_hc, {:offloaded_moe, router_w, %{table: table}, shared_w}} = lw
+    {_attn_hc, _attn_w, _mlp_hc, {:offloaded_moe, _router_w, %{table: table}, _shared_w}} = lw
     ro_st = ro_layer_state_templates(cfg, max_seq)
     b_opts = Layout.base_opts(cfg)
     dense_opts = Keyword.put(b_opts, :sparse?, false)
     slot_cap = min(cfg.num_experts_per_tok, cfg.num_experts)
     pool = ExpertSlots.new!(table, slot_cap, count: 1, table: :all, device_id: device_id)
-    [sg, su, sd] = ExpertSlots.slot_weights(pool, 0)
+    slot_weights = ExpertSlots.slot_weights(pool, 0)
 
-    h1_tmpl = Nx.template({1, 1, cfg.hc_dim}, :bf16)
-    x_mlp_tmpl = Nx.template({1, 1, cfg.hidden_size}, :bf16)
-    inj_mlp_tmpl = Nx.template({1, 1, cfg.hc_lowrank + cfg.hc_count}, :bf16)
-    pos_tmpl = Nx.template({}, :s64)
-    local_idx_tmpl = Nx.template({1, cfg.num_experts_per_tok}, :s32)
-    wts_tmpl = Nx.template({1, cfg.num_experts_per_tok}, :f32)
-    down_res_tmpl = Nx.template({1, cfg.num_experts_per_tok, cfg.hidden_size}, :bf16)
-    sh_gated_tmpl = Nx.template({1, cfg.hidden_size}, :bf16)
-    attn_router_w_tmpl = Nx.to_template({attn_hc, attn_w, mlp_hc, router_w})
-    shared_w_tmpl = Nx.to_template(shared_w)
-    sg_tmpl = Nx.to_template(sg)
-    su_tmpl = Nx.to_template(su)
-    sd_tmpl = Nx.to_template(sd)
-
-    attn_router_fun = build_attn_router_fun(lt, kernels, b_opts, dense_opts, false)
-
-    attn_audit =
-      case lt do
-        :linear_attention ->
-          compile_plan.(
-            :deltanet_offload_attn_router,
-            attn_router_fun,
-            [h1_tmpl, ro_st.gdn_conv, ro_st.gdn_rec, attn_router_w_tmpl]
-          )
-
-        :full_attention ->
-          compile_plan.(
-            :qsa_offload_attn_router,
-            attn_router_fun,
-            [
-              h1_tmpl,
-              ro_st.qsa_kv,
-              ro_st.qsa_kv,
-              ro_st.idx_k,
-              ro_st.idx_k,
-              pos_tmpl,
-              attn_router_w_tmpl
-            ]
-          )
-      end
-
-    merge_audit =
-      compile_plan.(
-        :moe_offload_cold_merge_combine,
-        fn h1, xm, im, d_res, sh_g, l_res, l_miss, wts, g_qw, u_qw, d_qw ->
-          moe_cold_merge_combine(
-            h1,
-            xm,
-            im,
-            d_res,
-            sh_g,
-            l_res,
-            l_miss,
-            wts,
-            g_qw,
-            u_qw,
-            d_qw,
-            b_opts
-          )
-        end,
-        [
-          h1_tmpl,
-          x_mlp_tmpl,
-          inj_mlp_tmpl,
-          down_res_tmpl,
-          sh_gated_tmpl,
-          local_idx_tmpl,
-          local_idx_tmpl,
-          wts_tmpl,
-          sg_tmpl,
-          su_tmpl,
-          sd_tmpl
-        ]
+    subplan_audits =
+      offloaded_layer_subplan_specs(
+        lt,
+        lw,
+        1,
+        1,
+        ro_st,
+        b_opts,
+        dense_opts,
+        slot_weights,
+        kernels
       )
+      |> Enum.map(fn {subplan_key, _fn_key, audit_name, fun, templates} ->
+        {subplan_key, compile_plan.(audit_name, fun, templates)}
+      end)
 
-    res_audit =
-      compile_plan.(
-        :moe_offload_all_resident,
-        fn h1, xm, im, l_all, wts, g_qw, u_qw, d_qw, sw ->
-          moe_all_resident_combine(h1, xm, im, l_all, wts, g_qw, u_qw, d_qw, sw, b_opts)
-        end,
-        [
-          h1_tmpl,
-          x_mlp_tmpl,
-          inj_mlp_tmpl,
-          local_idx_tmpl,
-          wts_tmpl,
-          sg_tmpl,
-          su_tmpl,
-          sd_tmpl,
-          shared_w_tmpl
-        ]
-      )
+    subplans = Map.new(subplan_audits)
+    attn_audit = Map.fetch!(subplans, :attn_router)
 
     %{
       name: attn_audit.name,
-      cmds: attn_audit.cmds + merge_audit.cmds,
-      kids: attn_audit.kids ++ merge_audit.kids,
-      jit_count: attn_audit.jit_count + merge_audit.jit_count + res_audit.jit_count,
+      cmds: Enum.reduce(subplan_audits, 0, fn {_k, a}, acc -> acc + a.cmds end),
+      kids: Enum.flat_map(subplan_audits, fn {_k, a} -> a.kids end),
+      jit_count: Enum.reduce(subplan_audits, 0, fn {_k, a}, acc -> acc + a.jit_count end),
       scratch_bytes:
-        max(attn_audit.scratch_bytes, max(merge_audit.scratch_bytes, res_audit.scratch_bytes)),
+        Enum.reduce(subplan_audits, 0, fn {_k, a}, acc -> max(acc, a.scratch_bytes) end),
       donation: attn_audit.donation,
-      subplans: %{
-        attn_router: attn_audit,
-        cold_merge_combine: merge_audit,
-        all_resident: res_audit
-      }
+      subplans: subplans
     }
   end
 

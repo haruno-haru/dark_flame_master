@@ -435,8 +435,37 @@ defmodule DarkFlameMaster.Qwen4ExpertOffloadTest do
           assert m_off.expert_offload == true and m_off.expert_offload_layers == [0, 1, 2, 3]
           audit = Qwen4.audit_plans!(m_off, 64)
           assert length(audit.deltanet_variants) == 3 and length(audit.qsa_variants) == 1
-          assert Enum.all?(audit.deltanet_variants, &(&1.subplans.all_resident.jit_count == 0))
-          assert Enum.all?(audit.qsa_variants, &(&1.subplans.all_resident.jit_count == 0))
+
+          expected_subplans =
+            MapSet.new([
+              :attn_router,
+              :all_resident,
+              :shared_only,
+              :cold_from_shared_combine,
+              :resident_and_shared,
+              :cold_merge_combine,
+              :shared_inject
+            ])
+
+          for variant <- audit.deltanet_variants ++ audit.qsa_variants do
+            assert MapSet.new(Map.keys(variant.subplans)) == expected_subplans
+            sub_vals = Map.values(variant.subplans)
+            assert Enum.all?(sub_vals, &(&1.cmds > 0))
+            assert variant.cmds == Enum.sum(Enum.map(sub_vals, & &1.cmds))
+            assert length(variant.kids) == variant.cmds
+            assert variant.jit_count == Enum.sum(Enum.map(sub_vals, & &1.jit_count))
+            assert variant.scratch_bytes == Enum.max(Enum.map(sub_vals, & &1.scratch_bytes))
+
+            for key <- [
+                  :all_resident,
+                  :shared_only,
+                  :cold_from_shared_combine,
+                  :resident_and_shared,
+                  :shared_inject
+                ] do
+              assert variant.subplans[key].jit_count == 0
+            end
+          end
 
           eng_res = Qwen4.compile_engine(m_res, 64, block_layers: 1, compile_sparse: true)
           eng_off = Qwen4.compile_engine(m_off, 64, block_layers: 4, compile_sparse: true)
