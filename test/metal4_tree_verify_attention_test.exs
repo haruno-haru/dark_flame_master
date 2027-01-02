@@ -64,21 +64,11 @@ defmodule DarkFlameMaster.Metal4TreeVerifyAttentionTest do
     |> Nx.as_type(type)
   end
 
-  defp plan_kernel_ids(
-         <<_magic::unsigned-little-32, _abi::unsigned-little-32, ncmd::unsigned-little-32,
-           _flags::unsigned-little-32, _scr::unsigned-little-64, rest::binary>>
-       ) do
-    for idx <- 0..(ncmd - 1)//1 do
-      <<kid::unsigned-little-16, _::binary>> = binary_part(rest, idx * 504, 504)
-      kid
-    end
-  end
-
   defp compile_plan_kids(fun, templates, plan_opts \\ []) do
     {graph, _schema} = Dynamic.build_graph(fun, templates, device: :gpu)
     {:ok, plan} = Metal4Plan.compile(graph, plan_opts)
     {:ok, bin, _scr} = Metal4Plan.encode(plan, {})
-    {plan_kernel_ids(bin), graph}
+    {Metal4Plan.Inspect.kernel_ids!(bin), graph}
   end
 
   defp compile_m4(fun, ts, opts \\ []) do
@@ -766,7 +756,7 @@ defmodule DarkFlameMaster.Metal4TreeVerifyAttentionTest do
 
       {:ok, plan_dual} = Metal4Plan.compile(graph_dual)
       assert {:ok, bin_dual, 0} = Metal4Plan.encode(plan_dual, {})
-      assert plan_kernel_ids(bin_dual) == [69, 69, 206]
+      assert Metal4Plan.Inspect.kernel_ids!(bin_dual) == [69, 69, 206]
 
       {graph_raw, _} =
         Dynamic.build_graph(
@@ -782,7 +772,7 @@ defmodule DarkFlameMaster.Metal4TreeVerifyAttentionTest do
 
       {:ok, plan_raw} = Metal4Plan.compile(graph_raw)
       assert {:ok, bin_raw, 0} = Metal4Plan.encode(plan_raw, {})
-      assert plan_kernel_ids(bin_raw) == [69, 207]
+      assert Metal4Plan.Inspect.kernel_ids!(bin_raw) == [69, 207]
 
       # Static accept_len == 0 emits only the state init copy (0 compaction kernel dispatch)
       {graph_zero, _} =
@@ -799,7 +789,7 @@ defmodule DarkFlameMaster.Metal4TreeVerifyAttentionTest do
 
       {:ok, plan_zero} = Metal4Plan.compile(graph_zero)
       assert {:ok, bin_zero, 0} = Metal4Plan.encode(plan_zero, {})
-      assert plan_kernel_ids(bin_zero) == [69]
+      assert Metal4Plan.Inspect.kernel_ids!(bin_zero) == [69]
     end
 
     @tag :gpu

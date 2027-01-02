@@ -104,21 +104,11 @@ defmodule DarkFlameMaster.Metal4QsaAttentionTest do
     |> Nx.as_type(type)
   end
 
-  defp plan_kernel_ids(
-         <<_magic::unsigned-little-32, _abi::unsigned-little-32, ncmd::unsigned-little-32,
-           _flags::unsigned-little-32, _scr::unsigned-little-64, rest::binary>>
-       ) do
-    for idx <- 0..(ncmd - 1)//1 do
-      <<kid::unsigned-little-16, _::binary>> = binary_part(rest, idx * 504, 504)
-      kid
-    end
-  end
-
   defp compile_plan_kids(fun, templates, plan_opts \\ []) do
     {graph, _schema} = Dynamic.build_graph(fun, templates, device: :gpu)
     {:ok, plan} = Metal4Plan.compile(graph, plan_opts)
     {:ok, bin, _scr} = Metal4Plan.encode(plan, {})
-    {plan_kernel_ids(bin), graph}
+    {Metal4Plan.Inspect.kernel_ids!(bin), graph}
   end
 
   defp mlx_python do

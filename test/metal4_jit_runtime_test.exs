@@ -2,6 +2,7 @@ defmodule DarkFlameMaster.Metal4JitRuntimeTest do
   use ExUnit.Case, async: false
 
   alias DarkFlameMaster.{GPU, NIF}
+  require DarkFlameMaster.Metal4Plan.ABI, as: ABI
 
   @plan_magic 0x344D4644
   @plan_abi 2
@@ -119,7 +120,7 @@ defmodule DarkFlameMaster.Metal4JitRuntimeTest do
     assert info.available == true
     assert info.enabled == true
     assert info.context_ready == true
-    assert info.bridge_abi == 29
+    assert info.bridge_abi == ABI.bridge_abi()
     assert info.jit_ok == true
     assert info.jit_lang in [400, 410]
     {ctx, info}
@@ -295,7 +296,7 @@ defmodule DarkFlameMaster.Metal4JitRuntimeTest do
     test "exposes bridge ABI metadata, device identity, and JIT counters" do
       if metal4_test_enabled?() do
         {_ctx, info} = require_metal4_jit!()
-        assert info.bridge_abi == 29
+        assert info.bridge_abi == ABI.bridge_abi()
         assert info.jit_ok == true
         assert info.jit_lang in [400, 410]
         assert is_binary(info.gpu_arch) and byte_size(info.gpu_arch) > 0

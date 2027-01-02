@@ -118,21 +118,11 @@ defmodule DarkFlameMaster.Metal4MoeTest do
     end)
   end
 
-  defp plan_kernel_ids(
-         <<_magic::unsigned-little-32, _abi::unsigned-little-32, ncmd::unsigned-little-32,
-           _flags::unsigned-little-32, _scr::unsigned-little-64, rest::binary>>
-       ) do
-    for idx <- 0..(ncmd - 1)//1 do
-      <<kid::unsigned-little-16, _::binary>> = binary_part(rest, idx * 504, 504)
-      kid
-    end
-  end
-
   defp compile_plan_kids(fun, templates, plan_opts \\ []) do
     {graph, _schema} = Dynamic.build_graph(fun, templates, device: :gpu)
     {:ok, plan} = Metal4Plan.compile(graph, plan_opts)
     {:ok, bin, _scr} = Metal4Plan.encode(plan, {})
-    plan_kernel_ids(bin)
+    Metal4Plan.Inspect.kernel_ids!(bin)
   end
 
   defp make_qw(shape, dtype, seed, scale, mode \\ :affine) do
@@ -1044,13 +1034,13 @@ defmodule DarkFlameMaster.Metal4MoeTest do
         {:ok, bin1, _} = Metal4Plan.encode(dyn_plan, {1})
         {:ok, bin24, _} = Metal4Plan.encode(dyn_plan, {24})
 
-        assert Enum.count(plan_kernel_ids(bin1), &(&1 == 149)) == 1 and
-                 Enum.count(plan_kernel_ids(bin1), &(&1 == 147)) == 1 and
-                 155 not in plan_kernel_ids(bin1)
+        assert Enum.count(Metal4Plan.Inspect.kernel_ids!(bin1), &(&1 == 149)) == 1 and
+                 Enum.count(Metal4Plan.Inspect.kernel_ids!(bin1), &(&1 == 147)) == 1 and
+                 155 not in Metal4Plan.Inspect.kernel_ids!(bin1)
 
-        assert Enum.count(plan_kernel_ids(bin24), &(&1 == 155)) == 1 and
-                 Enum.count(plan_kernel_ids(bin24), &(&1 == 215)) == 1 and
-                 Enum.count(plan_kernel_ids(bin24), &(&1 == 156)) == 1
+        assert Enum.count(Metal4Plan.Inspect.kernel_ids!(bin24), &(&1 == 155)) == 1 and
+                 Enum.count(Metal4Plan.Inspect.kernel_ids!(bin24), &(&1 == 215)) == 1 and
+                 Enum.count(Metal4Plan.Inspect.kernel_ids!(bin24), &(&1 == 156)) == 1
 
         # Gated strictly on staged_w4_ok (independent of prefill_nax_ok)
         {:ok, no_staged} =
@@ -1063,8 +1053,9 @@ defmodule DarkFlameMaster.Metal4MoeTest do
 
         {:ok, bin_so, _} = Metal4Plan.encode(staged_only, {24})
 
-        assert 155 in plan_kernel_ids(bin_so) and 215 in plan_kernel_ids(bin_so) and
-                 156 in plan_kernel_ids(bin_so)
+        assert 155 in Metal4Plan.Inspect.kernel_ids!(bin_so) and
+                 215 in Metal4Plan.Inspect.kernel_ids!(bin_so) and
+                 156 in Metal4Plan.Inspect.kernel_ids!(bin_so)
 
         # Adaptive bm selection: sparse (pairs < 12 * E) -> bm=16, dense (pairs >= 12 * E) -> bm=32
         extract_route_and_expert = fn bin ->
@@ -1132,12 +1123,12 @@ defmodule DarkFlameMaster.Metal4MoeTest do
 
         System.delete_env("DFM_M4_MOE_EXPERT_GLU")
         {:ok, bin_w16_auto, _} = Metal4Plan.encode(wide_plan, {16})
-        kids_w16_auto = plan_kernel_ids(bin_w16_auto)
+        kids_w16_auto = Metal4Plan.Inspect.kernel_ids!(bin_w16_auto)
         assert 215 not in kids_w16_auto and Enum.count(kids_w16_auto, &(&1 == 156)) == 3
         assert 74 in kids_w16_auto
 
         {:ok, bin_w128_auto, _} = Metal4Plan.encode(wide_plan, {128})
-        kids_w128_auto = plan_kernel_ids(bin_w128_auto)
+        kids_w128_auto = Metal4Plan.Inspect.kernel_ids!(bin_w128_auto)
         assert 215 in kids_w128_auto and Enum.count(kids_w128_auto, &(&1 == 156)) == 1
         System.put_env("DFM_M4_MOE_EXPERT_GLU", "1")
 

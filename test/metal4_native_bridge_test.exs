@@ -16,6 +16,8 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
     Quantization
   }
 
+  require DarkFlameMaster.Metal4Plan.ABI, as: ABI
+
   @gpu_backend {Backend, device: :gpu}
   @cpu_backend {Backend, device: :cpu}
 
@@ -523,7 +525,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
       assert info.metal41_ok == true
     end
 
-    assert info.kernel_count == 348
+    assert info.kernel_count == ABI.kernel_count()
     assert info.metallib_bytes > 0
     info
   end
@@ -543,16 +545,6 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         Process.sleep(1)
         do_wait_until(deadline, pred)
       end
-    end
-  end
-
-  defp plan_kernel_ids(
-         <<_magic::unsigned-little-32, _abi::unsigned-little-32, ncmd::unsigned-little-32,
-           _flags::unsigned-little-32, _scr::unsigned-little-64, rest::binary>>
-       ) do
-    for idx <- 0..(ncmd - 1)//1 do
-      <<kid::unsigned-little-16, _::binary>> = binary_part(rest, idx * 504, 504)
-      kid
     end
   end
 
@@ -601,7 +593,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           end)
 
         assert out =~ "Metal 4 native bridge: enabled"
-        assert out =~ "348 kernels"
+        assert out =~ "#{ABI.kernel_count()} kernels"
       end
     end
 
@@ -676,7 +668,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          enabled: true,
                          context_ready: false,
                          apple10_nax: true,
-                         kernel_count: 348,
+                         kernel_count: ABI.kernel_count(),
                          metallib_bytes: 65_536
                        }
                      end
@@ -765,7 +757,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
                          apple10_nax: true,
                          staged_w4_ok: false,
                          prefill_nax_ok: true,
-                         kernel_count: 348,
+                         kernel_count: ABI.kernel_count(),
                          metallib_bytes: 65_536
                        }
                      end
@@ -1034,7 +1026,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         {g_u, _} = Dynamic.build_graph(&Ops.qmm_plain/2, [x_u, qw_u], device: :gpu)
         {:ok, p_u} = Metal4Plan.compile(g_u)
         {:ok, bin_u, _} = Metal4Plan.encode(p_u, {})
-        assert Enum.any?(plan_kernel_ids(bin_u), &(&1 in 97..100))
+        assert Enum.any?(Metal4Plan.Inspect.kernel_ids!(bin_u), &(&1 in 97..100))
 
         y_u =
           run_m4_native!(&Ops.qmm_plain/2, [x_u, qw_u])
@@ -1096,14 +1088,14 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           {:ok, p_big} = Metal4Plan.compile(g_big)
           {:ok, bin_big, _} = Metal4Plan.encode(p_big, {})
           expected_plain = if n <= 32, do: 202..203, else: 101..104
-          assert Enum.any?(plan_kernel_ids(bin_big), &(&1 in expected_plain))
+          assert Enum.any?(Metal4Plan.Inspect.kernel_ids!(bin_big), &(&1 in expected_plain))
 
           {g_res, _} =
             Dynamic.build_graph(&Ops.qmm_residual/3, [x_big, qw_big, res_big], device: :gpu)
 
           {:ok, p_res} = Metal4Plan.compile(g_res)
           {:ok, bin_res, _} = Metal4Plan.encode(p_res, {})
-          assert Enum.any?(plan_kernel_ids(bin_res), &(&1 in 101..104))
+          assert Enum.any?(Metal4Plan.Inspect.kernel_ids!(bin_res), &(&1 in 101..104))
 
           y_m4 = run_m4_native!(&Ops.qmm_plain/2, [x_big, qw_big])
           y_mojo = compile_mojo(&Ops.qmm_plain/2, [x_big, qw_big]).(x_big, qw_big)
@@ -1244,10 +1236,13 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           {:ok, bin_rms, scr_rms} = Metal4Plan.encode(p_rms, {})
 
           if mode == :affine do
-            assert plan_kernel_ids(bin_rms) == [if(dtype == :bf16, do: 105, else: 106)]
+            assert Metal4Plan.Inspect.kernel_ids!(bin_rms) == [
+                     if(dtype == :bf16, do: 105, else: 106)
+                   ]
+
             assert scr_rms == 0
           else
-            refute Enum.any?(plan_kernel_ids(bin_rms), &(&1 in 105..110))
+            refute Enum.any?(Metal4Plan.Inspect.kernel_ids!(bin_rms), &(&1 in 105..110))
           end
 
           y_rms_m4 = run_m4_native!(&Ops.rms_qmm/3, [x_f, g_f, qw_f])
@@ -1264,7 +1259,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           {g_unw, _} = Dynamic.build_graph(&Ops.rms_unweighted_qmm/2, [x_f, qw_f], device: :gpu)
           {:ok, p_unw} = Metal4Plan.compile(g_unw)
           {:ok, bin_unw, _scr_unw} = Metal4Plan.encode(p_unw, {})
-          refute Enum.any?(plan_kernel_ids(bin_unw), &(&1 in 105..110))
+          refute Enum.any?(Metal4Plan.Inspect.kernel_ids!(bin_unw), &(&1 in 105..110))
 
           y_unw_m4 = run_m4_native!(&Ops.rms_unweighted_qmm/2, [x_f, qw_f])
           n_unw_unfused = run_m4_native!(&Ops.rms_norm_unweighted_fn/1, [x_f])
@@ -1282,7 +1277,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
 
           {:ok, p_cbg} = Metal4Plan.compile(g_cbg)
           {:ok, bin_cbg, _scr_cbg} = Metal4Plan.encode(p_cbg, {})
-          refute Enum.any?(plan_kernel_ids(bin_cbg), &(&1 in 105..110))
+          refute Enum.any?(Metal4Plan.Inspect.kernel_ids!(bin_cbg), &(&1 in 105..110))
 
           y_cbg_m4 = run_m4_native!(&Ops.rms_cbg_shift_qmm/3, [x_f, g_f, qw_f])
 
@@ -1312,7 +1307,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
               g_patched = %{g_rms_base | stages: stages_patched}
               {:ok, p_patched} = Metal4Plan.compile(g_patched)
               {:ok, bin_patched, _scr_patched} = Metal4Plan.encode(p_patched, {})
-              refute Enum.any?(plan_kernel_ids(bin_patched), &(&1 in 105..110))
+              refute Enum.any?(Metal4Plan.Inspect.kernel_ids!(bin_patched), &(&1 in 105..110))
             end
           end
 
@@ -1331,7 +1326,11 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           {graph_sw, _} = Dynamic.build_graph(&Ops.qmm_swiglu/2, [x_sw, qw_sw], device: :gpu)
           {:ok, p_sw} = Metal4Plan.compile(graph_sw)
           {:ok, bin_sw, scr_sw} = Metal4Plan.encode(p_sw, {})
-          assert plan_kernel_ids(bin_sw) == [if(dtype == :bf16, do: 107, else: 108)]
+
+          assert Metal4Plan.Inspect.kernel_ids!(bin_sw) == [
+                   if(dtype == :bf16, do: 107, else: 108)
+                 ]
+
           assert scr_sw == 0
 
           y_sw_m4 = run_m4_native!(&Ops.qmm_swiglu/2, [x_sw, qw_sw])
@@ -1358,10 +1357,14 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           {:ok, bin_rsw, scr_rsw} = Metal4Plan.encode(p_rsw, {})
 
           if mode == :affine do
-            assert plan_kernel_ids(bin_rsw) == [if(dtype == :bf16, do: 109, else: 110)]
+            assert Metal4Plan.Inspect.kernel_ids!(bin_rsw) == [
+                     if(dtype == :bf16, do: 109, else: 110)
+                   ]
+
             assert scr_rsw == 0
           else
-            assert List.last(plan_kernel_ids(bin_rsw)) == if(dtype == :bf16, do: 107, else: 108)
+            assert List.last(Metal4Plan.Inspect.kernel_ids!(bin_rsw)) ==
+                     if(dtype == :bf16, do: 107, else: 108)
           end
 
           y_rsw_m4 = run_m4_native!(&Ops.rms_qmm_swiglu/3, [x_sw, gamma_sw, qw_sw])
@@ -1379,10 +1382,14 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           {:ok, bin_rsw2, scr_rsw2} = Metal4Plan.encode(p_rsw2, {})
 
           if mode == :affine do
-            assert plan_kernel_ids(bin_rsw2) == [if(dtype == :bf16, do: 109, else: 110)]
+            assert Metal4Plan.Inspect.kernel_ids!(bin_rsw2) == [
+                     if(dtype == :bf16, do: 109, else: 110)
+                   ]
+
             assert scr_rsw2 == 0
           else
-            assert List.last(plan_kernel_ids(bin_rsw2)) == if(dtype == :bf16, do: 107, else: 108)
+            assert List.last(Metal4Plan.Inspect.kernel_ids!(bin_rsw2)) ==
+                     if(dtype == :bf16, do: 107, else: 108)
           end
 
           y_rsw2_m4 = run_m4_native!(&Ops.rms_qmm_swiglu_swapped/3, [x_sw, gamma_sw, qw_sw])
@@ -1421,7 +1428,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
 
         {:ok, p_multi} = Metal4Plan.compile(g_multi)
         {:ok, bin_multi, _} = Metal4Plan.encode(p_multi, {})
-        refute Enum.any?(plan_kernel_ids(bin_multi), &(&1 in 105..110))
+        refute Enum.any?(Metal4Plan.Inspect.kernel_ids!(bin_multi), &(&1 in 105..110))
         {n_m4, y_m4} = run_m4_native!(&Ops.rms_qmm_multi_use/3, [x_guard, g_guard, qw_sq])
 
         if run_mojo? do
@@ -1444,7 +1451,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
 
         {:ok, p_don} = Metal4Plan.compile(g_don)
         {:ok, bin_don, _} = Metal4Plan.encode(p_don, {})
-        refute Enum.any?(plan_kernel_ids(bin_don), &(&1 in 105..110))
+        refute Enum.any?(Metal4Plan.Inspect.kernel_ids!(bin_don), &(&1 in 105..110))
 
         f_don =
           DarkFlameMaster.compile(&Ops.rms_qmm/3, [Nx.donatable(x_guard), g_guard, qw_sq],
@@ -1464,7 +1471,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
 
         {:ok, p_dyn} = Metal4Plan.compile(g_dyn)
         {:ok, bin_dyn4, _} = Metal4Plan.encode(p_dyn, {4})
-        refute Enum.any?(plan_kernel_ids(bin_dyn4), &(&1 in 105..110))
+        refute Enum.any?(Metal4Plan.Inspect.kernel_ids!(bin_dyn4), &(&1 in 105..110))
 
         f_dyn =
           DarkFlameMaster.compile(&Ops.rms_qmm/3, [x_dyn_spec, g_guard, qw_sq],
@@ -1522,7 +1529,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
 
         {:ok, p_frsw_big} = Metal4Plan.compile(g_frsw_big)
         {:ok, bin_frsw_big, scr_frsw_big} = Metal4Plan.encode(p_frsw_big, {})
-        assert plan_kernel_ids(bin_frsw_big) == [109]
+        assert Metal4Plan.Inspect.kernel_ids!(bin_frsw_big) == [109]
         assert scr_frsw_big == 0
 
         n_rms_big = run_m4_native!(&Ops.rms_norm_fn/2, [x_rms_unit, g_rms_big])
@@ -1596,7 +1603,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         {g_fa, _} = Dynamic.build_graph(fa_fun, [q_fa, k_fa, v_fa], device: :gpu)
         {:ok, p_deg_fa} = Metal4Plan.compile(g_fa, staged_w4_ok: true, prefill_nax_ok: false)
         {:ok, bin_fa, scr_fa} = Metal4Plan.encode(p_deg_fa, {})
-        kids_fa = plan_kernel_ids(bin_fa)
+        kids_fa = Metal4Plan.Inspect.kernel_ids!(bin_fa)
         assert 50 in kids_fa
         refute Enum.any?(kids_fa, &(&1 in 56..59))
 
@@ -4459,7 +4466,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
 
           {:ok, plan} = Metal4Plan.compile(graph)
           {:ok, bin, _} = Metal4Plan.encode(plan, {})
-          assert plan_kernel_ids(bin) == [expected_kid]
+          assert Metal4Plan.Inspect.kernel_ids!(bin) == [expected_kid]
 
           # Execute fused (out-of-place and donated in-place) vs unfused 2-step execution
           base_g = to_gpu(base_cpu)
@@ -4547,7 +4554,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         {dyn_graph, _} = Dynamic.build_graph(dyn_fn, dyn_tmpls, device: :gpu)
         {:ok, dyn_m4_plan} = Metal4Plan.compile(dyn_graph)
         {:ok, dyn_m4_bin, _} = Metal4Plan.encode(dyn_m4_plan, {17})
-        assert plan_kernel_ids(dyn_m4_bin) == [193]
+        assert Metal4Plan.Inspect.kernel_ids!(dyn_m4_bin) == [193]
 
         dyn_fused =
           DarkFlameMaster.compile(
@@ -4645,7 +4652,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
 
         {:ok, plan} = Metal4Plan.compile(g)
         {:ok, bin, _} = Metal4Plan.encode(plan, {})
-        kids = plan_kernel_ids(bin)
+        kids = Metal4Plan.Inspect.kernel_ids!(bin)
         refute 193 in kids
         assert 181 in kids
         assert 114 in kids
@@ -4685,7 +4692,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
 
         {:ok, plan_preadd} = Metal4Plan.compile(g_preadd)
         {:ok, bin_preadd, _} = Metal4Plan.encode(plan_preadd, {})
-        preadd_kids = plan_kernel_ids(bin_preadd)
+        preadd_kids = Metal4Plan.Inspect.kernel_ids!(bin_preadd)
         refute 193 in preadd_kids
         assert 181 in preadd_kids
         assert 114 in preadd_kids
@@ -4905,7 +4912,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
         assert r4_con.api_version == 4
 
         for r <- [r_def, r3_ser, r4_ser, r4_con] do
-          assert r.bridge_abi == 29
+          assert r.bridge_abi == ABI.bridge_abi()
           assert r.exec_delta >= 15
           assert r.fallback_delta == 0
           assert r.commit_delta >= 1
@@ -4987,7 +4994,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           {g, _} = Dynamic.build_graph(&Ops.qmm_plain/2, [x_g, qw_g], device: :gpu)
           {:ok, plan} = Metal4Plan.compile(g, staged_w4_ok: true)
           {:ok, bin, _} = Metal4Plan.encode(plan, {})
-          assert plan_kernel_ids(bin) == [exp_kid]
+          assert Metal4Plan.Inspect.kernel_ids!(bin) == [exp_kid]
 
           ref_plain = Quantization.matmul(x_h, qw_h) |> Nx.as_type(:f32)
           y_plain = run_m4_native!(&Ops.qmm_plain/2, [x_g, qw_g])
@@ -5070,7 +5077,7 @@ defmodule DarkFlameMaster.Metal4NativeBridgeTest do
           {g, _} = Dynamic.build_graph(&Ops.qmm_plain/2, [x_g, qw_g], device: :gpu)
           {:ok, plan} = Metal4Plan.compile(g, staged_w4_ok: true)
           {:ok, bin, _} = Metal4Plan.encode(plan, {})
-          assert plan_kernel_ids(bin) == expect_kids
+          assert Metal4Plan.Inspect.kernel_ids!(bin) == expect_kids
 
           ref_plain = Quantization.matmul(x_h, qw_h) |> Nx.as_type(:f32)
           y_plain = run_m4_native!(&Ops.qmm_plain/2, [x_g, qw_g])

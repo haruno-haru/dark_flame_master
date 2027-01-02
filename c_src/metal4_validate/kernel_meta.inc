@@ -92,7 +92,8 @@ typedef enum {
     M4_FAM_GEMM_SPLITK_PART,
     M4_FAM_GDN_PRECOMPUTE,
     M4_FAM_GDN_SCAN,
-    M4_FAM_QMM_NAX_GMIX
+    M4_FAM_QMM_NAX_GMIX,
+    M4_FAM_COUNT
 } M4KernelFamily;
 
 typedef struct {

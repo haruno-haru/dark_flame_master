@@ -108,16 +108,6 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
   defp fp_tols(:f16), do: {5.0e-3, 5.0e-3}
   defp fp_tols(:bf16), do: {2.5e-2, 2.5e-2}
 
-  defp plan_kernel_ids(
-         <<_magic::unsigned-little-32, _abi::unsigned-little-32, ncmd::unsigned-little-32,
-           _flags::unsigned-little-32, _scr::unsigned-little-64, rest::binary>>
-       ) do
-    for idx <- 0..(ncmd - 1)//1 do
-      <<kid::unsigned-little-16, _::binary>> = binary_part(rest, idx * 504, 504)
-      kid
-    end
-  end
-
   describe "Metal 4.1 matmul2d_v2 device policy & cutoffs" do
     test "FP8 Apple11 (M>=16) vs Apple10 (M>=128) and persistent-TG dispatch policy" do
       a_dyn = DarkFlameMaster.dyn({:m, 128}, :f8_e4m3fn)
@@ -181,23 +171,23 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
         System.delete_env("DFM_M4_PERSISTENT")
         assert :unsupported == Metal4Plan.encode(p_a11_nt, {15})
         {:ok, bin16, _} = Metal4Plan.encode(p_a11_nt, {16})
-        assert plan_kernel_ids(bin16) == [k_fp8_pers]
+        assert Metal4Plan.Inspect.kernel_ids!(bin16) == [k_fp8_pers]
         {:ok, bin128, _} = Metal4Plan.encode(p_a11_nt, {128})
-        assert plan_kernel_ids(bin128) == [k_fp8_pers]
+        assert Metal4Plan.Inspect.kernel_ids!(bin128) == [k_fp8_pers]
         {:ok, bin512, _} = Metal4Plan.encode(p_a11_nt, {512})
-        assert plan_kernel_ids(bin512) == [k_fp8_nt]
+        assert Metal4Plan.Inspect.kernel_ids!(bin512) == [k_fp8_nt]
         {:ok, bin2048, _} = Metal4Plan.encode(p_a11_nt, {2048})
-        assert plan_kernel_ids(bin2048) == [k_fp8_nt_wide]
+        assert Metal4Plan.Inspect.kernel_ids!(bin2048) == [k_fp8_nt_wide]
 
         # DFM_M4_PERSISTENT=0 forces standard kernel even at small M
         System.put_env("DFM_M4_PERSISTENT", "0")
         {:ok, bin_no_pers, _} = Metal4Plan.encode(p_a11_nt, {64})
-        assert plan_kernel_ids(bin_no_pers) == [k_fp8_nt]
+        assert Metal4Plan.Inspect.kernel_ids!(bin_no_pers) == [k_fp8_nt]
 
         # DFM_M4_PERSISTENT=1 forces persistent kernel even at large M
         System.put_env("DFM_M4_PERSISTENT", "1")
         {:ok, bin_force_pers, _} = Metal4Plan.encode(p_a11_nt, {512})
-        assert plan_kernel_ids(bin_force_pers) == [k_fp8_pers]
+        assert Metal4Plan.Inspect.kernel_ids!(bin_force_pers) == [k_fp8_pers]
       after
         if prev_env,
           do: System.put_env("DFM_M4_PERSISTENT", prev_env),
@@ -206,15 +196,15 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
 
       # NN uses 64x64 on small grid
       {:ok, bin_nn, _} = Metal4Plan.encode(p_a11_nn, {16})
-      assert plan_kernel_ids(bin_nn) == [k_fp8_nn]
+      assert Metal4Plan.Inspect.kernel_ids!(bin_nn) == [k_fp8_nn]
 
       # Apple10: M < 128 unsupported; M=128 stays 64x64; M=6144 (96 TGs >= 80) uses 64x128
       assert :unsupported == Metal4Plan.encode(p_a10_nt, {16})
       assert :unsupported == Metal4Plan.encode(p_a10_nt, {127})
       {:ok, bin_a10, _} = Metal4Plan.encode(p_a10_nt, {128})
-      assert plan_kernel_ids(bin_a10) == [k_fp8_nt]
+      assert Metal4Plan.Inspect.kernel_ids!(bin_a10) == [k_fp8_nt]
       {:ok, bin_a10_lg, _} = Metal4Plan.encode(p_a10_nt, {6144})
-      assert plan_kernel_ids(bin_a10_lg) == [k_fp8_nt_wide]
+      assert Metal4Plan.Inspect.kernel_ids!(bin_a10_lg) == [k_fp8_nt_wide]
 
       # Metal 4.0 host (metal41_ok: false): always unsupported
       assert :unsupported == Metal4Plan.encode(p_m40_nt, {128})
@@ -289,19 +279,19 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
       try do
         System.put_env("DFM_M4_PERSISTENT", "0")
         {:ok, b11_64, _} = Metal4Plan.encode(p_fp8_nt_a11, {64})
-        assert plan_kernel_ids(b11_64) == [ABI.k_gemm_fp8_e4m3_nt_64x128()]
+        assert Metal4Plan.Inspect.kernel_ids!(b11_64) == [ABI.k_gemm_fp8_e4m3_nt_64x128()]
 
         {:ok, b10_128, _} = Metal4Plan.encode(p_fp8_nt_a10, {128})
-        assert plan_kernel_ids(b10_128) == [ABI.k_gemm_fp8_e4m3_nt()]
+        assert Metal4Plan.Inspect.kernel_ids!(b10_128) == [ABI.k_gemm_fp8_e4m3_nt()]
 
         {:ok, b10_256, _} = Metal4Plan.encode(p_fp8_nt_a10, {256})
-        assert plan_kernel_ids(b10_256) == [ABI.k_gemm_fp8_e4m3_nt_64x128()]
+        assert Metal4Plan.Inspect.kernel_ids!(b10_256) == [ABI.k_gemm_fp8_e4m3_nt_64x128()]
 
         # FP8 NN uses 64x128 on Apple11, stays 64x64 on Apple10
         {:ok, bnn_11, _} = Metal4Plan.encode(p_fp8_nn_a11, {512})
-        assert plan_kernel_ids(bnn_11) == [ABI.k_gemm_fp8_e4m3_nn_64x128()]
+        assert Metal4Plan.Inspect.kernel_ids!(bnn_11) == [ABI.k_gemm_fp8_e4m3_nn_64x128()]
         {:ok, bnn_10, _} = Metal4Plan.encode(p_fp8_nn_a10, {512})
-        assert plan_kernel_ids(bnn_10) == [ABI.k_gemm_fp8_e4m3_nn()]
+        assert Metal4Plan.Inspect.kernel_ids!(bnn_10) == [ABI.k_gemm_fp8_e4m3_nn()]
       after
         if prev_env,
           do: System.put_env("DFM_M4_PERSISTENT", prev_env),
@@ -332,11 +322,11 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
       {:ok, p_bf_a11} = Metal4Plan.compile(g_bf, a11_opts)
       {:ok, p_bf_a10} = Metal4Plan.compile(g_bf, a10_opts)
       {:ok, bf11_64, _} = Metal4Plan.encode(p_bf_a11, {64})
-      assert plan_kernel_ids(bf11_64) == [ABI.k_gemm_nt_bf16_64x128()]
+      assert Metal4Plan.Inspect.kernel_ids!(bf11_64) == [ABI.k_gemm_nt_bf16_64x128()]
       {:ok, bf10_128, _} = Metal4Plan.encode(p_bf_a10, {128})
-      assert plan_kernel_ids(bf10_128) == [ABI.k_gemm_nt_bf16()]
+      assert Metal4Plan.Inspect.kernel_ids!(bf10_128) == [ABI.k_gemm_nt_bf16()]
       {:ok, bf10_256, _} = Metal4Plan.encode(p_bf_a10, {256})
-      assert plan_kernel_ids(bf10_256) == [ABI.k_gemm_nt_bf16_64x128()]
+      assert Metal4Plan.Inspect.kernel_ids!(bf10_256) == [ABI.k_gemm_nt_bf16_64x128()]
     end
 
     test "INT8 x INT8 -> INT32 enables at M>=16 on both Apple10 and Apple11" do
@@ -366,7 +356,7 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
 
         assert :unsupported == Metal4Plan.encode(plan, {15})
         {:ok, bin16, _} = Metal4Plan.encode(plan, {16})
-        assert plan_kernel_ids(bin16) == [ABI.k_gemm_int8_nt()]
+        assert Metal4Plan.Inspect.kernel_ids!(bin16) == [ABI.k_gemm_int8_nt()]
       end
     end
   end
@@ -396,12 +386,12 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
           {g_nt, _} = Dynamic.build_graph(f_nt, [to_gpu(a), to_gpu(b_nt)], device: :gpu)
           {:ok, p_nt} = Metal4Plan.compile(g_nt)
           {:ok, bin_nt, _} = Metal4Plan.encode(p_nt, {})
-          assert plan_kernel_ids(bin_nt) == [expected_nt]
+          assert Metal4Plan.Inspect.kernel_ids!(bin_nt) == [expected_nt]
 
           {g_nn, _} = Dynamic.build_graph(f_nn, [to_gpu(a), to_gpu(b_nn)], device: :gpu)
           {:ok, p_nn} = Metal4Plan.compile(g_nn)
           {:ok, bin_nn, _} = Metal4Plan.encode(p_nn, {})
-          assert plan_kernel_ids(bin_nn) == [expected_nn]
+          assert Metal4Plan.Inspect.kernel_ids!(bin_nn) == [expected_nn]
 
           b0 = GPU.metal4_bridge_info().exec_count
           y_nt = Dynamic.jit_apply(f_nt, [to_gpu(a), to_gpu(b_nt)], device: :gpu)
@@ -445,7 +435,7 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
           {g_res, _} = Dynamic.build_graph(f_res, [a_g, b_g, res_g], device: :gpu)
           {:ok, p_res} = Metal4Plan.compile(g_res)
           {:ok, bin_res, _} = Metal4Plan.encode(p_res, {})
-          assert length(plan_kernel_ids(bin_res)) == 1
+          assert length(Metal4Plan.Inspect.kernel_ids!(bin_res)) == 1
 
           y_bmm = Dynamic.jit_apply(f_bmm, [a_g, b_g], device: :gpu)
           assert_fp_close(y_bmm, ref_base, atol, rtol)
@@ -489,7 +479,7 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
               {:ok, p_std} = Metal4Plan.compile(g_std)
               {:ok, bin_std, _} = Metal4Plan.encode(p_std, {})
 
-              assert plan_kernel_ids(bin_std) in [
+              assert Metal4Plan.Inspect.kernel_ids!(bin_std) in [
                        [ABI.k_gemm_fp8_e4m3_nt()],
                        [ABI.k_gemm_fp8_e4m3_nt_64x128()]
                      ]
@@ -501,7 +491,11 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
               {g_pers, _} = Dynamic.build_graph(f, [a_g, b_g], device: :gpu)
               {:ok, p_pers} = Metal4Plan.compile(g_pers)
               {:ok, bin_pers, _} = Metal4Plan.encode(p_pers, {})
-              assert plan_kernel_ids(bin_pers) == [ABI.k_gemm_fp8_e4m3_nt_persist()]
+
+              assert Metal4Plan.Inspect.kernel_ids!(bin_pers) == [
+                       ABI.k_gemm_fp8_e4m3_nt_persist()
+                     ]
+
               f_pers = DarkFlameMaster.compile(f, [a_g, b_g], device: :gpu, metal4_native: true)
               out_pers = f_pers.(a_g, b_g)
 
@@ -551,7 +545,7 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
           {g, _} = Dynamic.build_graph(f, [a_g, b_g], device: :gpu)
           {:ok, p} = Metal4Plan.compile(g)
           {:ok, bin, _} = Metal4Plan.encode(p, {})
-          assert plan_kernel_ids(bin) == [expected_kid]
+          assert Metal4Plan.Inspect.kernel_ids!(bin) == [expected_kid]
 
           b0 = GPU.metal4_bridge_info().exec_count
           y = Dynamic.jit_apply(f, [a_g, b_g], device: :gpu)
@@ -561,7 +555,7 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
           {g_res, _} = Dynamic.build_graph(f_res, [a_g, b_g, res_g], device: :gpu)
           {:ok, p_res} = Metal4Plan.compile(g_res)
           {:ok, bin_res, _} = Metal4Plan.encode(p_res, {})
-          assert plan_kernel_ids(bin_res) == [expected_kid]
+          assert Metal4Plan.Inspect.kernel_ids!(bin_res) == [expected_kid]
 
           y_res = Dynamic.jit_apply(f_res, [a_g, b_g, res_g], device: :gpu)
 
@@ -602,7 +596,7 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
           {g, _} = Dynamic.build_graph(f, [a_g, b_g], device: :gpu)
           {:ok, p} = Metal4Plan.compile(g)
           {:ok, bin, _} = Metal4Plan.encode(p, {})
-          assert plan_kernel_ids(bin) == [expected_kid]
+          assert Metal4Plan.Inspect.kernel_ids!(bin) == [expected_kid]
 
           y = Dynamic.jit_apply(f, [a_g, b_g], device: :gpu)
           assert Nx.reduce_max(Nx.abs(Nx.subtract(to_host(y), ref))) |> Nx.to_number() == 0
@@ -731,7 +725,7 @@ defmodule DarkFlameMaster.Metal4Matmul2dV2Test do
       {g, _} = Dynamic.build_graph(f, [a_g, b_g], device: :gpu)
       {:ok, p} = Metal4Plan.compile(g)
       {:ok, bin, _} = Metal4Plan.encode(p, {})
-      assert plan_kernel_ids(bin) == [expected_kid]
+      assert Metal4Plan.Inspect.kernel_ids!(bin) == [expected_kid]
     end
 
     y = Dynamic.jit_apply(f, [a_g, b_g], device: :gpu)

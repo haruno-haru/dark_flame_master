@@ -9,6 +9,16 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro plan_magic, do: @plan_magic
   @plan_abi 2
   defmacro plan_abi, do: @plan_abi
+  @bridge_abi 29
+  defmacro bridge_abi, do: @bridge_abi
+  @kernel_count 348
+  defmacro kernel_count, do: @kernel_count
+  @base_kernel_count 319
+  defmacro base_kernel_count, do: @base_kernel_count
+  @m41_kernel_base 290
+  defmacro m41_kernel_base, do: @m41_kernel_base
+  @m41_kernel_end 319
+  defmacro m41_kernel_end, do: @m41_kernel_end
   @plan_flag_flush 1
   defmacro plan_flag_flush, do: @plan_flag_flush
   @plan_flag_concurrent 2

@@ -300,7 +300,7 @@ static DfmM4Cmd make_qmm_fused_cmd(
 
 static void test_kernel_metadata_table(void) {
     CHECK(sizeof(kKernelNames) / sizeof(kKernelNames[0]) == DFM_M4_KERNEL_COUNT);
-    uint8_t fam_seen[M4_FAM_QMM_NAX_GMIX + 1];
+    uint8_t fam_seen[M4_FAM_COUNT];
     memset(fam_seen, 0, sizeof(fam_seen));
     for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
         CHECK(kKernelNames[i] != NULL);
@@ -310,7 +310,7 @@ static void test_kernel_metadata_table(void) {
         }
         M4KernelMeta m = dfm_m4_kernel_meta((uint16_t)i);
         CHECK(m.family != M4_FAM_UNKNOWN);
-        CHECK((unsigned)m.family <= (unsigned)M4_FAM_QMM_NAX_GMIX);
+        CHECK((unsigned)m.family < (unsigned)M4_FAM_COUNT);
         fam_seen[m.family] = 1u;
         CHECK(m.nargs >= 1u && m.nargs <= DFM_M4_MAX_ARGS);
         CHECK(m.params_len >= 8u && m.params_len <= DFM_M4_MAX_PARAMS);
@@ -325,7 +325,7 @@ static void test_kernel_metadata_table(void) {
             CHECK(m.alias_a < m.nargs && m.alias_b < m.nargs && m.alias_a != m.alias_b);
         }
     }
-    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_QMM_NAX_GMIX; f++) {
+    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f < (unsigned)M4_FAM_COUNT; f++) {
         CHECK(fam_seen[f] == 1u);
     }
     uint16_t bad_kids[] = { DFM_M4_KERNEL_COUNT, (uint16_t)(DFM_M4_KERNEL_COUNT + 1u), 0x7FFFu, 0xFFFFu };
@@ -357,7 +357,7 @@ static void test_unknown_kernel_and_family_rejection(void) {
 
     M4KernelFamily bad_fams[] = {
         M4_FAM_UNKNOWN,
-        (M4KernelFamily)(M4_FAM_QMM_NAX_GMIX + 1),
+        M4_FAM_COUNT,
         (M4KernelFamily)999,
         (M4KernelFamily)-1
     };
@@ -4211,6 +4211,44 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         c->grid[1] = 1u;
         c->grid[2] = 1u;
         memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_TOP_K_RADIX_ZERO ||
+               m->family == M4_FAM_TOP_K_RADIX_HIST ||
+               m->family == M4_FAM_TOP_K_RADIX_COMPACT ||
+               m->family == M4_FAM_TOP_K_RADIX_SORT) {
+        M4TopKRadixParams p;
+        memset(&p, 0, sizeof(p));
+        p.rows = 1u + rng_u32(2u);
+        p.k = 1u + rng_u32(64u);
+        p.cols = p.k + rng_u32(2048u);
+        p.splits = 1u + rng_u32(64u);
+        p.in_dtype = rng_u32(3u);
+        p.norm_mode = rng_u32(3u);
+        p.val_dtype = rng_u32(3u);
+        p.idx_dtype = rng_u32(2u);
+        uint32_t min_cap = p.splits * p.k;
+        if (min_cap < 512u) min_cap = 512u;
+        p.cand_cap = min_cap + rng_u32(4096u - min_cap + 1u);
+        c->tg[0] = 256u;
+        c->tg[1] = 1u;
+        c->tg[2] = 1u;
+        if (m->family == M4_FAM_TOP_K_RADIX_ZERO) {
+            c->grid[0] = p.rows * 8u;
+            c->grid[1] = 1u;
+        } else if (m->family == M4_FAM_TOP_K_RADIX_HIST ||
+                   m->family == M4_FAM_TOP_K_RADIX_COMPACT) {
+            c->grid[0] = p.splits;
+            c->grid[1] = p.rows;
+        } else {
+            c->grid[0] = p.rows;
+            c->grid[1] = 1u;
+        }
+        c->grid[2] = 1u;
+        for (uint8_t a = 0; a < m->nargs; a++) {
+            if (c->args[a].space != DFM_M4_SPACE_NULL) {
+                c->args[a].length = (uint64_t)(64u + rng_u32(24576u));
+            }
+        }
+        memcpy(c->params, &p, sizeof(p));
     }
 }
 
@@ -4241,8 +4279,49 @@ static void test_fuzz_malformed_pod_20000(void) {
     DfmM4Ctx ctx;
     uint32_t ok_cnt = 0u, bounds_cnt = 0u, unsup_cnt = 0u, enc_cnt = 0u;
     uint32_t jit_ok_cnt = 0u, desc_reject_cnt = 0u, m3_ext_seq = 0u;
+    uint32_t radix_mode2_hits[4] = { 0u, 0u, 0u, 0u };
     uint32_t ok_by_kid[DFM_M4_KERNEL_COUNT];
     memset(ok_by_kid, 0, sizeof(ok_by_kid));
+
+    /* Verify structured radix Top-K fuzz seeds pass deep parameter validation for all 4 families. */
+    {
+        static const uint16_t radix_kids[4] = {
+            DFM_M4_K_TOP_K_RADIX_ZERO,
+            DFM_M4_K_TOP_K_RADIX_HIST,
+            DFM_M4_K_TOP_K_RADIX_COMPACT,
+            DFM_M4_K_TOP_K_RADIX_SORT
+        };
+        init_fake_ctx(&ctx);
+        for (uint32_t ri = 0u; ri < 4u; ri++) {
+            M4KernelMeta rm = dfm_m4_kernel_meta(radix_kids[ri]);
+            for (uint32_t trial = 0u; trial < 8u; trial++) {
+                DfmM4Cmd rc_cmd;
+                memset(&rc_cmd, 0, sizeof(rc_cmd));
+                rc_cmd.kernel_id = radix_kids[ri];
+                populate_family_params(&rc_cmd, &rm);
+                CHECK(rc_cmd.tg[0] == 256u && rc_cmd.tg[1] == 1u && rc_cmd.tg[2] == 1u);
+                DfmM4ResolvedArg rargs[DFM_M4_MAX_ARGS];
+                memset(rargs, 0, sizeof(rargs));
+                for (uint8_t a = 0u; a < rm.nargs; a++) {
+                    rargs[a].mtl_buf = &g_fake_buf_objs[a];
+                    rargs[a].abs_offset = 0u;
+                    rargs[a].rel_offset = 0u;
+                    rargs[a].length = 131072u;
+                    rargs[a].is_null = 0u;
+                    rargs[a].slot = a;
+                    rargs[a].space = ((rm.write_mask & (uint16_t)(1u << a)) != 0u)
+                        ? DFM_M4_SPACE_OUT : DFM_M4_SPACE_IN;
+                    rargs[a].flags = ((rm.write_mask & (uint16_t)(1u << a)) != 0u)
+                        ? (uint8_t)(DFM_M4_ARG_READ | DFM_M4_ARG_WRITE) : DFM_M4_ARG_READ;
+                }
+                uint16_t eff_r = 0u, eff_w = 0u, full_w = 0u;
+                uint64_t rbytes[DFM_M4_MAX_ARGS], wbytes[DFM_M4_MAX_ARGS];
+                CHECK(dfm_m4_validate_kernel_params(
+                    &ctx, &rm, &rc_cmd, 256u, rargs, &eff_r, &eff_w, &full_w, rbytes, wbytes
+                ) == DFM_M4_OK);
+            }
+        }
+    }
 
     for (uint32_t it = 0; it < FUZZ_ITERS; it++) {
         init_fake_ctx(&ctx);
@@ -4315,6 +4394,9 @@ static void test_fuzz_malformed_pod_20000(void) {
                 M4KernelMeta m = dfm_m4_kernel_meta(kid);
                 cmds[c].kernel_id = kid;
                 populate_family_params(&cmds[c], &m);
+                if (kid >= DFM_M4_K_TOP_K_RADIX_ZERO && kid <= DFM_M4_K_TOP_K_RADIX_SORT) {
+                    radix_mode2_hits[kid - DFM_M4_K_TOP_K_RADIX_ZERO]++;
+                }
             }
             uint64_t sb = (rng_u32(2u) == 0u) ? 0u : (uint64_t)rng_u32(32768u);
             plen = pack_plan(plan_buf, sizeof(plan_buf), cmds, ncmd, sb, rng_u32(2u));
@@ -4495,14 +4577,19 @@ static void test_fuzz_malformed_pod_20000(void) {
     for (uint16_t k = 111u; k < DFM_M4_KERNEL_COUNT; k++) {
         if (ok_by_kid[k] > 0u) ext_covered++;
     }
+    for (uint32_t ri = 0u; ri < 4u; ri++) {
+        CHECK(radix_mode2_hits[ri] > 0u);
+    }
     CHECK(ext_covered == (uint32_t)(DFM_M4_KERNEL_COUNT - 111u));
     CHECK(ok_cnt > 1000u);
     CHECK(jit_ok_cnt > 500u);
     CHECK(desc_reject_cnt > 1000u);
     CHECK(bounds_cnt > 5000u);
     CHECK(unsup_cnt > 1000u);
-    printf("PASS: test_fuzz_malformed_pod_20000 (ok=%u ext_cov=%u/%u jit_ok=%u desc_rej=%u bounds=%u unsupported=%u encode=%u)\n",
-           ok_cnt, ext_covered, (uint32_t)(DFM_M4_KERNEL_COUNT - 111u), jit_ok_cnt, desc_reject_cnt, bounds_cnt, unsup_cnt, enc_cnt);
+    printf("PASS: test_fuzz_malformed_pod_20000 (ok=%u ext_cov=%u/%u radix_m2=%u/%u/%u/%u jit_ok=%u desc_rej=%u bounds=%u unsupported=%u encode=%u)\n",
+           ok_cnt, ext_covered, (uint32_t)(DFM_M4_KERNEL_COUNT - 111u),
+           radix_mode2_hits[0], radix_mode2_hits[1], radix_mode2_hits[2], radix_mode2_hits[3],
+           jit_ok_cnt, desc_reject_cnt, bounds_cnt, unsup_cnt, enc_cnt);
 }
 
 static void test_conv1d_and_rms_norm_ex_validation(void) {

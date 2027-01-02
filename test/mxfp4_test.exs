@@ -428,7 +428,7 @@ defmodule DarkFlameMaster.Mxfp4Test do
           {graph, _} = Dynamic.build_graph(&Mxfp4Ops.dequant_only/1, [qw_gpu], device: :gpu)
           assert {:ok, plan} = Metal4Plan.compile(graph)
           assert {:ok, bin, _} = Metal4Plan.encode(plan, {})
-          assert Enum.any?(plan_kernel_ids(bin), &(&1 in 233..235))
+          assert Enum.any?(Metal4Plan.Inspect.kernel_ids!(bin), &(&1 in 233..235))
 
           before = GPU.metal4_bridge_info().exec_count
           deq_gpu = Dynamic.jit_apply(&Mxfp4Ops.dequant_only/1, [qw_gpu], device: :gpu)
@@ -452,12 +452,12 @@ defmodule DarkFlameMaster.Mxfp4Test do
         {g1, _} = Dynamic.build_graph(&Mxfp4Ops.qmm/2, [x, qw], device: :gpu)
         assert {:ok, plan1} = Metal4Plan.compile(g1)
         assert {:ok, bin1, _} = Metal4Plan.encode(plan1, {})
-        assert Enum.any?(plan_kernel_ids(bin1), &(&1 in 221..232))
+        assert Enum.any?(Metal4Plan.Inspect.kernel_ids!(bin1), &(&1 in 221..232))
 
         {g2, _} = Dynamic.build_graph(&Mxfp4Ops.dequant_then_dot/2, [x, qw], device: :gpu)
         assert {:ok, plan2} = Metal4Plan.compile(g2)
         assert {:ok, bin2, _} = Metal4Plan.encode(plan2, {})
-        assert Enum.any?(plan_kernel_ids(bin2), &(&1 in 221..232))
+        assert Enum.any?(Metal4Plan.Inspect.kernel_ids!(bin2), &(&1 in 221..232))
       end
     end
 
@@ -513,7 +513,7 @@ defmodule DarkFlameMaster.Mxfp4Test do
             {128, k_hw}
           ] do
         {:ok, bin, _} = Metal4Plan.encode(plan_a11, {m})
-        assert plan_kernel_ids(bin) == [expected_kid], "apple11 M=#{m}"
+        assert Metal4Plan.Inspect.kernel_ids!(bin) == [expected_kid], "apple11 M=#{m}"
       end
 
       # Apple10: M<=4 -> GEMV, M=5..127 -> Safe Split-Scale NAX, M>=128 -> HW tensor_blockwise
@@ -527,13 +527,13 @@ defmodule DarkFlameMaster.Mxfp4Test do
             {256, k_hw}
           ] do
         {:ok, bin, _} = Metal4Plan.encode(plan_a10, {m})
-        assert plan_kernel_ids(bin) == [expected_kid], "apple10 M=#{m}"
+        assert Metal4Plan.Inspect.kernel_ids!(bin) == [expected_kid], "apple10 M=#{m}"
       end
 
       # Metal 4.0 fallback (metal41_ok: false): never emits hw tensor_blockwise
       for {m, expected_kid} <- [{4, k_gemv}, {8, k_nax}, {128, k_nax}] do
         {:ok, bin, _} = Metal4Plan.encode(plan_m40, {m})
-        assert plan_kernel_ids(bin) == [expected_kid], "metal40 M=#{m}"
+        assert Metal4Plan.Inspect.kernel_ids!(bin) == [expected_kid], "metal40 M=#{m}"
       end
 
       # bfloat and f32 stay on Safe Split-Scale NAX even at M=256 on Apple11
@@ -554,7 +554,7 @@ defmodule DarkFlameMaster.Mxfp4Test do
           )
 
         {:ok, bt, _} = Metal4Plan.encode(pt, {})
-        assert plan_kernel_ids(bt) == [expected_nax]
+        assert Metal4Plan.Inspect.kernel_ids!(bt) == [expected_nax]
       end
     end
 
@@ -584,7 +584,7 @@ defmodule DarkFlameMaster.Mxfp4Test do
             {g, _} = Dynamic.build_graph(&Mxfp4Ops.qmm/2, [x_g, qw_g], device: :gpu)
             {:ok, plan} = Metal4Plan.compile(g)
             {:ok, bin, _} = Metal4Plan.encode(plan, {})
-            assert plan_kernel_ids(bin) == [ABI.k_qmm_mxfp4_hw_f16()]
+            assert Metal4Plan.Inspect.kernel_ids!(bin) == [ABI.k_qmm_mxfp4_hw_f16()]
           end
 
           b0 = GPU.metal4_bridge_info().exec_count
@@ -877,16 +877,6 @@ defmodule DarkFlameMaster.Mxfp4Test do
 
         assert_all_close_rel(gpu_l, ref_l, 2.0e-2, 2.0e-2)
       end
-    end
-  end
-
-  defp plan_kernel_ids(
-         <<_magic::unsigned-little-32, _abi::unsigned-little-32, ncmd::unsigned-little-32,
-           _flags::unsigned-little-32, _scr::unsigned-little-64, rest::binary>>
-       ) do
-    for idx <- 0..(ncmd - 1)//1 do
-      <<kid::unsigned-little-16, _::binary>> = binary_part(rest, idx * 504, 504)
-      kid
     end
   end
 
