@@ -253,6 +253,12 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
   defp op_ephemeral_def({:qmm, s}) when is_map(s),
     do: {:ok, {:qmm_splitk_tmp, Map.fetch!(s, :out_id)}}
 
+  defp op_ephemeral_def({:gemm, s}) when is_map(s),
+    do: {:ok, {:gemm_splitk_tmp, Map.fetch!(s, :out_id)}}
+
+  defp op_ephemeral_def({:gemm_mixed, s}) when is_map(s),
+    do: {:ok, {:gemm_mixed_splitk_tmp, Map.fetch!(s, :out_id)}}
+
   defp op_ephemeral_def({:top_k_norm, s}) when is_map(s),
     do: {:ok, {:topk_radix_tmp, Map.fetch!(s, :val_id)}}
 
@@ -317,6 +323,8 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
           {:block_score_tmp, _} -> def_idx
           {:arg_tmp, _} -> def_idx
           {:qmm_splitk_tmp, _} -> def_idx
+          {:gemm_splitk_tmp, _} -> def_idx
+          {:gemm_mixed_splitk_tmp, _} -> def_idx
           {:topk_radix_tmp, _} -> def_idx
           {:q2_shortlist_tmp, _} -> def_idx
           {:moe_route_tmp, _} -> max(def_idx, Map.get(uses, key, def_idx))
@@ -349,6 +357,9 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
     # 1. Pre-evaluate dynamic sizes for all scratch keys + FlashDecode/ArgReduce/MoE/Indexer/SplitK/TopK plans
     q2_shortlist = compute_q2_shortlist_meta(plan.ops, dims_tuple)
 
+    {gemm_splitk, gemm_mixed_splitk} =
+      compute_gemm_splitk_meta(plan.ops, dims_tuple, gpu_core_count)
+
     {fa_splits, fd_gqa_splits, arg_splits, moe_routes, block_scores, qmm_splitk, topk_radix} =
       Enum.reduce(plan.ops, {%{}, %{}, %{}, %{}, %{}, %{}, %{}}, fn
         {:qmm, s}, {fa_acc, gqa_acc, arg_acc, moe_acc, bs_acc, sk_acc, tk_acc} ->
@@ -366,10 +377,11 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
                  rem(k, 64) == 0 and rem(x_off, 8) == 0 and rem(w_off, 16) == 0 and
                  m <= max_i32() and n <= max_i32() and k <= max_i32() and m * n <= 262_144 do
               base_tgs = ceil_div(n, 64) * ceil_div(m, 64)
+              target_tgs = max(gpu_core_count * 4, 48)
 
-              if base_tgs < 32 do
+              if base_tgs < target_tgs do
                 k_tiles = div(k, 64)
-                target_sk = ceil_div(40, max(base_tgs, 1))
+                target_sk = ceil_div(target_tgs, max(base_tgs, 1))
                 max_sk_k = div(k_tiles, 8)
                 max_sk_mem = div(8_388_608, max(m * n * 4, 1))
                 sk = min(min(target_sk, 16), min(max_sk_k, max_sk_mem))
@@ -578,6 +590,14 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
               {_sk, tot} = Map.fetch!(qmm_splitk, oid)
               tot
 
+            {:gemm_splitk_tmp, oid} ->
+              {_sk, tot} = Map.fetch!(gemm_splitk, oid)
+              tot
+
+            {:gemm_mixed_splitk_tmp, oid} ->
+              {_sk, tot} = Map.fetch!(gemm_mixed_splitk, oid)
+              tot
+
             {:topk_radix_tmp, oid} ->
               {_, _, _, _, _, _, _, _, _, tot} = Map.fetch!(topk_radix, oid)
               tot
@@ -615,6 +635,8 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
       moe_routes: moe_routes,
       block_scores: block_scores,
       qmm_splitk: qmm_splitk,
+      gemm_splitk: gemm_splitk,
+      gemm_mixed_splitk: gemm_mixed_splitk,
       topk_radix: topk_radix,
       q2_shortlist: q2_shortlist,
       staged_w4_ok?: staged_w4_ok?,
@@ -683,6 +705,68 @@ defmodule DarkFlameMaster.Metal4Plan.Liveness do
         {:gated_delta_verify_tree, s} -> api_v4? or eval_dim(s.m, dims_tuple) > 8
         _ -> false
       end)
+    end
+  end
+
+  defp compute_gemm_splitk_meta(ops, dims_tuple, gpu_core_count) do
+    target_tgs = max(gpu_core_count * 4, 48)
+
+    Enum.reduce(ops, {%{}, %{}}, fn
+      {:gemm, s}, {g_acc, gm_acc} ->
+        m = eval_dim(s.m, dims_tuple)
+        n = eval_dim(s.n, dims_tuple)
+        k = eval_dim(s.k, dims_tuple)
+        batch = eval_dim(s.batch, dims_tuple)
+
+        delegates_gemv? =
+          s.type in [{:bf, 16}, {:f, 16}] and s.trans_b? and m <= 8 and s.res_id == nil
+
+        entry =
+          if s.type in [{:bf, 16}, {:f, 16}] and not delegates_gemv? and batch == 1 and
+               m > 0 and n > 0 and n <= 256 and k >= 2048 and
+               m <= max_i32() and n <= max_i32() and k <= max_i32() and m * n <= 262_144 do
+            pick_gemm_splitk(m, n, k, 64, 64, 64, target_tgs)
+          else
+            {1, 0}
+          end
+
+        {Map.put(g_acc, s.out_id, entry), gm_acc}
+
+      {:gemm_mixed, s}, {g_acc, gm_acc} ->
+        m = eval_dim(s.m, dims_tuple)
+        n = eval_dim(s.n, dims_tuple)
+        k = eval_dim(s.k, dims_tuple)
+        batch = eval_dim(s.batch, dims_tuple)
+        use_gemv? = m <= 8 and s.trans_b?
+
+        entry =
+          if not use_gemv? and batch == 1 and m > 0 and n > 0 and n <= 256 and k >= 2048 and
+               m <= max_i32() and n <= max_i32() and k <= max_i32() and m * n <= 262_144 do
+            {bm, bn, bk} = if s.lhs_type == {:f, 32}, do: {32, 32, 32}, else: {64, 64, 64}
+            pick_gemm_splitk(m, n, k, bm, bn, bk, target_tgs)
+          else
+            {1, 0}
+          end
+
+        {g_acc, Map.put(gm_acc, s.out_id, entry)}
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp pick_gemm_splitk(m, n, k, bm, bn, bk, target_tgs) do
+    base_tgs = ceil_div(n, bn) * ceil_div(m, bm)
+
+    if base_tgs < target_tgs do
+      k_chunks = ceil_div(k, bk)
+      target_sk = ceil_div(target_tgs, max(base_tgs, 1))
+      max_sk_k = div(k_chunks, 8)
+      max_sk_mem = div(8_388_608, max(m * n * 4, 1))
+      sk = min(min(target_sk, 16), min(max_sk_k, max_sk_mem))
+      if sk >= 2, do: {sk, sk * m * n * 4}, else: {1, 0}
+    else
+      {1, 0}
     end
   end
 

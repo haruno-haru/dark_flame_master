@@ -410,7 +410,19 @@ static const char *const kKernelNames[] = {
     "dfm_m4_q2_pass2_rerank_w6g64_bf16",
     "dfm_m4_q2_pass2_rerank_w6g64_f16",
     "dfm_m4_q2_pass2_rerank_w4g64_bf16",
-    "dfm_m4_q2_pass2_rerank_w4g64_f16"
+    "dfm_m4_q2_pass2_rerank_w4g64_f16",
+
+    /* 330..339: Split-K narrow-N dense/mixed GEMM partials and F32 reduction */
+    "dfm_m4_gemm_nt_bf16_part",
+    "dfm_m4_gemm_nn_bf16_part",
+    "dfm_m4_gemm_nt_f16_part",
+    "dfm_m4_gemm_nn_f16_part",
+    "dfm_m4_splitk_reduce_f32",
+    "dfm_m4_splitk_reduce_f32_inplace",
+    "dfm_m4_gemm_f32a_nt_bf16_part",
+    "dfm_m4_gemm_f32a_nn_bf16_part",
+    "dfm_m4_gemm_f32a_nt_f16_part",
+    "dfm_m4_gemm_f32a_nn_f16_part"
 };
 
 _Static_assert(

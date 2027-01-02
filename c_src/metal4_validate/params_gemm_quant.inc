@@ -944,6 +944,40 @@ static int32_t dfm_m4_validate_params_gemm_quant(M4ParamValCtx *vc) {
             out_write_bytes[4] = out_req;
             break;
         }
+        case M4_FAM_GEMM_SPLITK_PART: {
+            M4GemmParams p;
+            memcpy(&p, cmd->params, sizeof(p));
+            uint32_t split_k = p.epilogue;
+            if (tg_total != 128u || p.M == 0u || p.N == 0u || p.K == 0u ||
+                split_k < 2u || split_k > 32u || p.batch_count != 1u ||
+                p.a_batch_stride != 0u || p.b_batch_stride != 0u || p.out_batch_stride != 0u ||
+                p.M > (uint32_t)INT32_MAX || p.N > (uint32_t)INT32_MAX || p.K > (uint32_t)INT32_MAX) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t tiles_n = dfm_m4_ceil_div_u64(p.N, meta->aux1);
+            uint64_t tiles_m = dfm_m4_ceil_div_u64(p.M, meta->aux0);
+            uint64_t prod_tiles = 0u;
+            if (!dfm_m4_mul_u64(tiles_m, tiles_n, &prod_tiles) ||
+                prod_tiles > UINT32_MAX || tiles_m > UINT32_MAX / 8u ||
+                cmd->grid[0] != tiles_n || cmd->grid[1] != tiles_m || cmd->grid[2] != split_k) {
+                return DFM_M4_E_BOUNDS;
+            }
+            uint64_t a_req = 0u, b_req = 0u, out_req = 0u;
+            if (!dfm_m4_mul3_u64(p.M, p.K, eb, &a_req) ||
+                !dfm_m4_mul3_u64(p.K, p.N, 2u, &b_req) ||
+                !dfm_m4_mul4_u64(split_k, p.M, p.N, 4u, &out_req) ||
+                !dfm_m4_need_buf(&rargs[0], a_req, eb) ||
+                !dfm_m4_need_buf(&rargs[1], b_req, 2u) ||
+                !dfm_m4_need_buf(&rargs[2], out_req, 4u)) {
+                return DFM_M4_E_BOUNDS;
+            }
+            rmask |= (uint16_t)((1u << 0) | (1u << 1));
+            out_read_bytes[0] = a_req;
+            out_read_bytes[1] = b_req;
+            full_wmask |= (uint16_t)(1u << 2);
+            out_write_bytes[2] = out_req;
+            break;
+        }
         case M4_FAM_SPLITK_REDUCE: {
             M4SplitkReduceParams p;
             memcpy(&p, cmd->params, sizeof(p));

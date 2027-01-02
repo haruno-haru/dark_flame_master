@@ -300,7 +300,7 @@ static DfmM4Cmd make_qmm_fused_cmd(
 
 static void test_kernel_metadata_table(void) {
     CHECK(sizeof(kKernelNames) / sizeof(kKernelNames[0]) == DFM_M4_KERNEL_COUNT);
-    uint8_t fam_seen[M4_FAM_Q2_PASS2_RERANK + 1];
+    uint8_t fam_seen[M4_FAM_GEMM_SPLITK_PART + 1];
     memset(fam_seen, 0, sizeof(fam_seen));
     for (uint32_t i = 0; i < DFM_M4_KERNEL_COUNT; i++) {
         CHECK(kKernelNames[i] != NULL);
@@ -310,7 +310,7 @@ static void test_kernel_metadata_table(void) {
         }
         M4KernelMeta m = dfm_m4_kernel_meta((uint16_t)i);
         CHECK(m.family != M4_FAM_UNKNOWN);
-        CHECK((unsigned)m.family <= (unsigned)M4_FAM_Q2_PASS2_RERANK);
+        CHECK((unsigned)m.family <= (unsigned)M4_FAM_GEMM_SPLITK_PART);
         fam_seen[m.family] = 1u;
         CHECK(m.nargs >= 1u && m.nargs <= DFM_M4_MAX_ARGS);
         CHECK(m.params_len >= 8u && m.params_len <= DFM_M4_MAX_PARAMS);
@@ -325,7 +325,7 @@ static void test_kernel_metadata_table(void) {
             CHECK(m.alias_a < m.nargs && m.alias_b < m.nargs && m.alias_a != m.alias_b);
         }
     }
-    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_Q2_PASS2_RERANK; f++) {
+    for (unsigned f = (unsigned)M4_FAM_QMM_W4_GEMV; f <= (unsigned)M4_FAM_GEMM_SPLITK_PART; f++) {
         CHECK(fam_seen[f] == 1u);
     }
     uint16_t bad_kids[] = { DFM_M4_KERNEL_COUNT, (uint16_t)(DFM_M4_KERNEL_COUNT + 1u), 0x7FFFu, 0xFFFFu };
@@ -357,7 +357,7 @@ static void test_unknown_kernel_and_family_rejection(void) {
 
     M4KernelFamily bad_fams[] = {
         M4_FAM_UNKNOWN,
-        (M4KernelFamily)(M4_FAM_Q2_PASS2_RERANK + 1),
+        (M4KernelFamily)(M4_FAM_GEMM_SPLITK_PART + 1),
         (M4KernelFamily)999,
         (M4KernelFamily)-1
     };
@@ -2475,19 +2475,21 @@ static void build_valid_plan_for_kid(
         }
         case M4_FAM_QMM_W4_STAGED64_PART:
         case M4_FAM_SPLITK_REDUCE: {
+            int is_f32 = (base_kid == DFM_M4_K_SPLITK_REDUCE_F32);
             int is_f16 = (base_kid == DFM_M4_K_QMM_W4_NAX_STAGED64_PART_F16 ||
                           base_kid == DFM_M4_K_SPLITK_REDUCE_F16);
             uint16_t part_kid = is_f16 ? DFM_M4_K_QMM_W4_NAX_STAGED64_PART_F16 : DFM_M4_K_QMM_W4_NAX_STAGED64_PART_BF16;
-            uint16_t red_kid = is_f16 ? DFM_M4_K_SPLITK_REDUCE_F16 : DFM_M4_K_SPLITK_REDUCE_BF16;
-            uint16_t red_inpl = is_f16 ? DFM_M4_K_SPLITK_REDUCE_F16_INPLACE : DFM_M4_K_SPLITK_REDUCE_BF16_INPLACE;
+            uint16_t red_kid = is_f32 ? DFM_M4_K_SPLITK_REDUCE_F32 : (is_f16 ? DFM_M4_K_SPLITK_REDUCE_F16 : DFM_M4_K_SPLITK_REDUCE_BF16);
+            uint16_t red_inpl = is_f32 ? DFM_M4_K_SPLITK_REDUCE_F32_INPLACE : (is_f16 ? DFM_M4_K_SPLITK_REDUCE_F16_INPLACE : DFM_M4_K_SPLITK_REDUCE_BF16_INPLACE);
             uint32_t sk_m = 64u, sk_n = 64u, sk_k = 128u, sk = 2u;
-            uint64_t part_b = (uint64_t)sk * sk_m * sk_n * 4u, out_b = (uint64_t)sk_m * sk_n * 2u;
+            uint64_t out_eb = is_f32 ? 4u : 2u;
+            uint64_t part_b = (uint64_t)sk * sk_m * sk_n * 4u, out_b = (uint64_t)sk_m * sk_n * out_eb;
             ins[0] = make_binding(0u, 0u, (uint64_t)sk_m * sk_k * 2u, 32768u);
             ins[1] = make_binding(1u, 0u, (uint64_t)sk_n * (sk_k / 8u) * 4u, 32768u);
             ins[2] = make_binding(2u, 0u, (uint64_t)sk_n * (sk_k / 64u) * 2u, 4096u);
             ins[3] = make_binding(3u, 0u, (uint64_t)sk_n * (sk_k / 64u) * 2u, 4096u);
-            ins[4] = make_binding(4u, 0u, out_b, 16384u);
-            outs[0] = want_inpl ? ins[4] : make_binding(10u, 0u, out_b, 16384u);
+            ins[4] = make_binding(4u, 0u, out_b, 32768u);
+            outs[0] = want_inpl ? ins[4] : make_binding(10u, 0u, out_b, 32768u);
             *scr = make_binding(30u, 0u, part_b, 65536u);
             *out_scr_ptr = scr; *out_scr_bytes = part_b;
             *out_num_in = 5u; *out_num_out = 1u; *out_ncmd = 2u;
@@ -2521,6 +2523,31 @@ static void build_valid_plan_for_kid(
             memset(&sp, 0, sizeof(sp));
             sp.total_elems = sk_m * sk_n; sp.split_k = sk; sp.epilogue = 1u;
             memcpy(cmds[1].params, &sp, sizeof(sp));
+            break;
+        }
+        case M4_FAM_GEMM_SPLITK_PART: {
+            uint32_t sk_m = 64u, sk_n = 68u, sk_k = 128u, sk = 2u;
+            uint64_t a_b = (uint64_t)sk_m * sk_k * eb;
+            uint64_t b_b = (uint64_t)sk_k * sk_n * 2u;
+            uint64_t part_b = (uint64_t)sk * sk_m * sk_n * 4u;
+            ins[0] = make_binding(0u, 0u, a_b, 65536u);
+            ins[1] = make_binding(1u, 0u, b_b, 65536u);
+            outs[0] = make_binding(10u, 0u, part_b, 65536u);
+            *out_num_in = 2u; *out_num_out = 1u;
+            cmds[0].kernel_id = base_kid; cmds[0].kernel_inplace = 0xFFFFu;
+            cmds[0].nargs = 3u; cmds[0].params_len = sizeof(M4GemmParams);
+            cmds[0].alias_a = 0xFFu; cmds[0].alias_b = 0xFFu;
+            cmds[0].grid[0] = (uint32_t)dfm_m4_ceil_div_u64(sk_n, bm.aux1);
+            cmds[0].grid[1] = (uint32_t)dfm_m4_ceil_div_u64(sk_m, bm.aux0);
+            cmds[0].grid[2] = sk;
+            cmds[0].tg[0] = 128u; cmds[0].tg[1] = 1u; cmds[0].tg[2] = 1u;
+            cmds[0].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, a_b);
+            cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, b_b);
+            cmds[0].args[2] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_WRITE, 0u, 0u, part_b);
+            M4GemmParams gp;
+            memset(&gp, 0, sizeof(gp));
+            gp.M = sk_m; gp.N = sk_n; gp.K = sk_k; gp.epilogue = sk; gp.batch_count = 1u;
+            memcpy(cmds[0].params, &gp, sizeof(gp));
             break;
         }
         case M4_FAM_BCAST_GATED_ADD_RMS_NORM: {
@@ -3793,6 +3820,19 @@ static void populate_family_params(DfmM4Cmd *c, const M4KernelMeta *m) {
         c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.N, 64u);
         c->grid[1] = (uint32_t)dfm_m4_ceil_div_u64(p.M, 64u);
         c->grid[2] = p.pad0;
+        memcpy(c->params, &p, sizeof(p));
+    } else if (m->family == M4_FAM_GEMM_SPLITK_PART) {
+        M4GemmParams p;
+        memset(&p, 0, sizeof(p));
+        p.M = 1u + rng_u32(128u);
+        p.N = 1u + rng_u32(256u);
+        p.K = 1u + rng_u32(512u);
+        p.epilogue = 2u + rng_u32(7u);
+        p.batch_count = 1u;
+        c->tg[0] = 128u; c->tg[1] = 1u; c->tg[2] = 1u;
+        c->grid[0] = (uint32_t)dfm_m4_ceil_div_u64(p.N, m->aux1);
+        c->grid[1] = (uint32_t)dfm_m4_ceil_div_u64(p.M, m->aux0);
+        c->grid[2] = p.epilogue;
         memcpy(c->params, &p, sizeof(p));
     } else if (m->family == M4_FAM_SPLITK_REDUCE) {
         M4SplitkReduceParams p;
@@ -6177,6 +6217,82 @@ static void test_group_mix_bcast_add_and_splitk_validation(void) {
     memcpy(sk_cmds[0].params, &skp, sizeof(skp));
     plen = pack_plan(plan, sizeof(plan), sk_cmds, 2u, part_b, 0u);
     CHECK(validate_plan_no_jit(&ctx, plan, plen, sk_ins, 5u, sk_outs, 1u, &sk_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+
+    /* 5b) Dense/Mixed GEMM Split-K partial + SPLITK_REDUCE_F32 (out-of-place, donated, bounds guards) */
+    {
+        uint32_t gsk_m = 64u, gsk_n = 68u, gsk_k = 2048u, gsk_sk = 4u;
+        uint64_t gsk_a_b = (uint64_t)gsk_m * gsk_k * 2u;
+        uint64_t gsk_b_b = (uint64_t)gsk_k * gsk_n * 2u;
+        uint64_t gsk_part_b = (uint64_t)gsk_sk * gsk_m * gsk_n * 4u;
+        uint64_t gsk_out_b = (uint64_t)gsk_m * gsk_n * 4u;
+        DfmM4BufBinding gsk_ins[3] = {
+            make_binding(0u, 0u, gsk_a_b, 524288u),
+            make_binding(1u, 0u, gsk_b_b, 524288u),
+            make_binding(2u, 0u, gsk_out_b, 65536u)
+        };
+        DfmM4BufBinding gsk_outs[1] = { make_binding(3u, 0u, gsk_out_b, 65536u) };
+        DfmM4BufBinding gsk_scr = make_binding(4u, 0u, gsk_part_b, 262144u);
+
+        DfmM4Cmd gsk_cmds[2];
+        memset(gsk_cmds, 0, sizeof(gsk_cmds));
+        gsk_cmds[0].kernel_id = DFM_M4_K_GEMM_NT_BF16_PART;
+        gsk_cmds[0].kernel_inplace = 0xFFFFu;
+        gsk_cmds[0].nargs = 3u;
+        gsk_cmds[0].params_len = sizeof(M4GemmParams);
+        gsk_cmds[0].alias_a = 0xFFu; gsk_cmds[0].alias_b = 0xFFu;
+        gsk_cmds[0].grid[0] = 2u; gsk_cmds[0].grid[1] = 1u; gsk_cmds[0].grid[2] = gsk_sk;
+        gsk_cmds[0].tg[0] = 128u; gsk_cmds[0].tg[1] = 1u; gsk_cmds[0].tg[2] = 1u;
+        gsk_cmds[0].args[0] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 0u, 0u, gsk_a_b);
+        gsk_cmds[0].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 1u, 0u, gsk_b_b);
+        gsk_cmds[0].args[2] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_WRITE, 0u, 0u, gsk_part_b);
+        M4GemmParams gskp;
+        memset(&gskp, 0, sizeof(gskp));
+        gskp.M = gsk_m; gskp.N = gsk_n; gskp.K = gsk_k; gskp.epilogue = gsk_sk; gskp.batch_count = 1u;
+        memcpy(gsk_cmds[0].params, &gskp, sizeof(gskp));
+
+        gsk_cmds[1].kernel_id = DFM_M4_K_SPLITK_REDUCE_F32;
+        gsk_cmds[1].kernel_inplace = DFM_M4_K_SPLITK_REDUCE_F32_INPLACE;
+        gsk_cmds[1].nargs = 3u;
+        gsk_cmds[1].params_len = sizeof(M4SplitkReduceParams);
+        gsk_cmds[1].alias_a = 1u; gsk_cmds[1].alias_b = 2u;
+        gsk_cmds[1].cmd_flags = DFM_M4_CMD_FLAG_NULL_ALIAS_A_ON_INPL;
+        gsk_cmds[1].grid[0] = (uint32_t)dfm_m4_ceil_div_u64(dfm_m4_ceil_div_u64(gsk_m * gsk_n, 4u), 256u);
+        gsk_cmds[1].grid[1] = 1u; gsk_cmds[1].grid[2] = 1u;
+        gsk_cmds[1].tg[0] = 256u; gsk_cmds[1].tg[1] = 1u; gsk_cmds[1].tg[2] = 1u;
+        gsk_cmds[1].args[0] = make_arg(DFM_M4_SPACE_SCRATCH, DFM_M4_ARG_READ, 0u, 0u, gsk_part_b);
+        gsk_cmds[1].args[1] = make_arg(DFM_M4_SPACE_IN, DFM_M4_ARG_READ, 2u, 0u, gsk_out_b);
+        gsk_cmds[1].args[2] = make_arg(DFM_M4_SPACE_OUT, DFM_M4_ARG_READ | DFM_M4_ARG_WRITE, 0u, 0u, gsk_out_b);
+        M4SplitkReduceParams gsrp;
+        memset(&gsrp, 0, sizeof(gsrp));
+        gsrp.total_elems = gsk_m * gsk_n; gsrp.split_k = gsk_sk; gsrp.epilogue = 1u;
+        memcpy(gsk_cmds[1].params, &gsrp, sizeof(gsrp));
+
+        plen = pack_plan(plan, sizeof(plan), gsk_cmds, 2u, gsk_part_b, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gsk_ins, 3u, gsk_outs, 1u, &gsk_scr, NULL, NULL) == DFM_M4_OK);
+        DfmM4BufBinding gsk_outs_don[1] = { gsk_ins[2] };
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gsk_ins, 3u, gsk_outs_don, 1u, &gsk_scr, NULL, NULL) == DFM_M4_OK);
+
+        /* Reject uninitialized scratch for SPLITK_REDUCE_F32 alone */
+        plen = pack_plan(plan, sizeof(plan), &gsk_cmds[1], 1u, gsk_part_b, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gsk_ins, 3u, gsk_outs, 1u, &gsk_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+        /* Reject batch_count != 1, non-zero batch stride, split_k == 1, split_k == 33, and bad grid */
+        gskp.batch_count = 2u;
+        memcpy(gsk_cmds[0].params, &gskp, sizeof(gskp));
+        plen = pack_plan(plan, sizeof(plan), gsk_cmds, 2u, gsk_part_b, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gsk_ins, 3u, gsk_outs, 1u, &gsk_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+        gskp.batch_count = 1u; gskp.a_batch_stride = 64u;
+        memcpy(gsk_cmds[0].params, &gskp, sizeof(gskp));
+        plen = pack_plan(plan, sizeof(plan), gsk_cmds, 2u, gsk_part_b, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gsk_ins, 3u, gsk_outs, 1u, &gsk_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+        gskp.a_batch_stride = 0u; gskp.epilogue = 1u; gsk_cmds[0].grid[2] = 1u;
+        memcpy(gsk_cmds[0].params, &gskp, sizeof(gskp));
+        plen = pack_plan(plan, sizeof(plan), gsk_cmds, 2u, gsk_part_b, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gsk_ins, 3u, gsk_outs, 1u, &gsk_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+        gskp.epilogue = 33u; gsk_cmds[0].grid[2] = 33u;
+        memcpy(gsk_cmds[0].params, &gskp, sizeof(gskp));
+        plen = pack_plan(plan, sizeof(plan), gsk_cmds, 2u, gsk_part_b, 0u);
+        CHECK(validate_plan_no_jit(&ctx, plan, plen, gsk_ins, 3u, gsk_outs, 1u, &gsk_scr, NULL, NULL) == DFM_M4_E_BOUNDS);
+    }
 
     /* 6) BCAST_GATED_ADD_RMS_NORM (out-of-place + donated in-place + invalid bounds) */
     DfmM4BufBinding bgn_ins[4] = {

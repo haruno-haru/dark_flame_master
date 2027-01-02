@@ -88,7 +88,8 @@ typedef enum {
     M4_FAM_PREFAULT_PAGES,
     M4_FAM_QMM_TO_Q2_G64_MSE,
     M4_FAM_Q2_G64_PASS1_TOP2,
-    M4_FAM_Q2_PASS2_RERANK
+    M4_FAM_Q2_PASS2_RERANK,
+    M4_FAM_GEMM_SPLITK_PART
 } M4KernelFamily;
 
 typedef struct {
@@ -1180,6 +1181,42 @@ static M4KernelMeta dfm_m4_kernel_meta(uint16_t kid) {
             m.elem_bytes = 2u;
             m.write_mask = (uint16_t)(1u << 6);
             m.aux0 = (kid >= DFM_M4_K_Q2_PASS2_RERANK_W4G64_BF16) ? 4u : 6u;
+            return m;
+        case DFM_M4_K_GEMM_NT_BF16_PART:
+        case DFM_M4_K_GEMM_NN_BF16_PART:
+        case DFM_M4_K_GEMM_NT_F16_PART:
+        case DFM_M4_K_GEMM_NN_F16_PART:
+            m.family = M4_FAM_GEMM_SPLITK_PART;
+            m.nargs = 3u;
+            m.params_len = sizeof(M4GemmParams);
+            m.elem_bytes = 2u;
+            m.write_mask = (uint16_t)(1u << 2);
+            m.aux0 = 64u;
+            m.aux1 = 64u;
+            return m;
+        case DFM_M4_K_SPLITK_REDUCE_F32:
+        case DFM_M4_K_SPLITK_REDUCE_F32_INPLACE:
+            m.family = M4_FAM_SPLITK_REDUCE;
+            m.nargs = 3u;
+            m.params_len = sizeof(M4SplitkReduceParams);
+            m.elem_bytes = 4u;
+            m.is_inplace = (uint8_t)(kid == DFM_M4_K_SPLITK_REDUCE_F32_INPLACE);
+            m.inplace_partner = m.is_inplace ? 0xFFFFu : DFM_M4_K_SPLITK_REDUCE_F32_INPLACE;
+            m.alias_a = 1u;
+            m.alias_b = 2u;
+            m.write_mask = (uint16_t)(1u << 2);
+            return m;
+        case DFM_M4_K_GEMM_F32A_NT_BF16_PART:
+        case DFM_M4_K_GEMM_F32A_NN_BF16_PART:
+        case DFM_M4_K_GEMM_F32A_NT_F16_PART:
+        case DFM_M4_K_GEMM_F32A_NN_F16_PART:
+            m.family = M4_FAM_GEMM_SPLITK_PART;
+            m.nargs = 3u;
+            m.params_len = sizeof(M4GemmParams);
+            m.elem_bytes = 4u;
+            m.write_mask = (uint16_t)(1u << 2);
+            m.aux0 = 32u;
+            m.aux1 = 32u;
             return m;
         default:
             return m;

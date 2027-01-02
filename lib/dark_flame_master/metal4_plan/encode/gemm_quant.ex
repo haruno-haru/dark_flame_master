@@ -602,52 +602,85 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
         _ = i32_nonneg!(m)
         _ = i32_nonneg!(n)
         _ = i32_nonneg!(k)
-        wide? = wide_tile_ok?(m, n, batch, ctx)
-        {kid, kid_inpl, bm, bn} = select_gemm_kernel(s.type, s.trans_b?, wide?)
-        gx = ceil_div(n, bn)
-        gy = ceil_div(m, bm)
 
-        args = [
-          resolve_buf(s.a_id, arg_read(), ctx),
-          resolve_buf(s.b_id, arg_read(), ctx),
-          if(has_res?, do: resolve_buf(s.res_id, arg_read(), ctx), else: null_arg()),
-          resolve_buf(s.out_id, if(has_res?, do: arg_rw(), else: arg_write()), ctx)
-        ]
+        case Map.get(ctx.gemm_splitk, s.out_id, {1, 0}) do
+          {sk, part_len} when sk >= 2 and part_len > 0 ->
+            {part_off, _cap} = Map.fetch!(ctx.scratch, {:gemm_splitk_tmp, s.out_id})
+            a_arg = resolve_buf(s.a_id, arg_read(), ctx)
+            b_arg = resolve_buf(s.b_id, arg_read(), ctx)
+            res_arg = if(has_res?, do: resolve_buf(s.res_id, arg_read(), ctx), else: null_arg())
+            out_arg = resolve_buf(s.out_id, if(has_res?, do: arg_rw(), else: arg_write()), ctx)
 
-        params =
-          <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
-            bool_u32(has_res?)::unsigned-little-32, u32!(batch)::unsigned-little-32,
-            u32!(m * k)::unsigned-little-32, u32!(k * n)::unsigned-little-32,
-            u32!(m * n)::unsigned-little-32>>
+            part_kid = select_gemm_part_kernel(false, s.type, s.trans_b?)
+            {red_kid, red_inpl} = select_splitk_reduce_kernel(s.type)
 
-        if has_res? do
-          [
-            pack_cmd(
-              kid,
-              kid_inpl,
-              2,
-              3,
-              flag_null_alias_a_on_inpl(),
-              {gx, gy, batch},
-              {128, 1, 1},
-              args,
-              params
+            encode_gemm_splitk_pair(
+              part_kid,
+              red_kid,
+              red_inpl,
+              64,
+              64,
+              m,
+              n,
+              k,
+              sk,
+              part_off,
+              part_len,
+              has_res?,
+              a_arg,
+              b_arg,
+              res_arg,
+              out_arg
             )
-          ]
-        else
-          [
-            pack_cmd(
-              kid,
-              no_inplace(),
-              no_alias(),
-              no_alias(),
-              0,
-              {gx, gy, batch},
-              {128, 1, 1},
-              args,
-              params
-            )
-          ]
+
+          _ ->
+            wide? = wide_tile_ok?(m, n, batch, ctx)
+            {kid, kid_inpl, bm, bn} = select_gemm_kernel(s.type, s.trans_b?, wide?)
+            gx = ceil_div(n, bn)
+            gy = ceil_div(m, bm)
+
+            args = [
+              resolve_buf(s.a_id, arg_read(), ctx),
+              resolve_buf(s.b_id, arg_read(), ctx),
+              if(has_res?, do: resolve_buf(s.res_id, arg_read(), ctx), else: null_arg()),
+              resolve_buf(s.out_id, if(has_res?, do: arg_rw(), else: arg_write()), ctx)
+            ]
+
+            params =
+              <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32,
+                u32!(k)::unsigned-little-32, bool_u32(has_res?)::unsigned-little-32,
+                u32!(batch)::unsigned-little-32, u32!(m * k)::unsigned-little-32,
+                u32!(k * n)::unsigned-little-32, u32!(m * n)::unsigned-little-32>>
+
+            if has_res? do
+              [
+                pack_cmd(
+                  kid,
+                  kid_inpl,
+                  2,
+                  3,
+                  flag_null_alias_a_on_inpl(),
+                  {gx, gy, batch},
+                  {128, 1, 1},
+                  args,
+                  params
+                )
+              ]
+            else
+              [
+                pack_cmd(
+                  kid,
+                  no_inplace(),
+                  no_alias(),
+                  no_alias(),
+                  0,
+                  {gx, gy, batch},
+                  {128, 1, 1},
+                  args,
+                  params
+                )
+              ]
+            end
         end
       end
     end
@@ -668,41 +701,77 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
       has_res? = s.res_id != nil
       use_gemv? = m <= 8 and s.trans_b?
 
-      flags =
-        bit(x_is_f32?, 0) |||
-          bit(s.trans_b?, 1) |||
-          bit(has_res?, 2) |||
-          bit(out_is_half?, 3) |||
-          bit(w_is_f16?, 4)
-
-      {kid, grid, tg} =
-        if use_gemv? do
-          if m == 1 and n <= 512 and k >= 1024 do
-            {k_bf16_gemv_f32(), {n, 1, batch}, {128, 1, 1}}
-          else
-            {k_bf16_gemv_f32(), {ceil_div(n, 2), 1, batch}, {64, 1, 1}}
-          end
-        else
+      case Map.get(ctx.gemm_mixed_splitk, s.out_id, {1, 0}) do
+        {sk, part_len} when not use_gemv? and sk >= 2 and part_len > 0 ->
           _ = i32_nonneg!(m)
           _ = i32_nonneg!(n)
           _ = i32_nonneg!(k)
-          {k_bf16_gemm_f32(), {ceil_div(n, 32), ceil_div(m, 32), batch}, {128, 1, 1}}
-        end
+          {part_off, _cap} = Map.fetch!(ctx.scratch, {:gemm_mixed_splitk_tmp, s.out_id})
+          a_arg = resolve_buf(s.a_id, arg_read(), ctx)
+          b_arg = resolve_buf(s.b_id, arg_read(), ctx)
+          res_arg = if(has_res?, do: resolve_buf(s.res_id, arg_read(), ctx), else: null_arg())
+          out_arg = resolve_buf(s.out_id, if(has_res?, do: arg_rw(), else: arg_write()), ctx)
 
-      args = [
-        if(k > 0, do: resolve_buf(s.a_id, arg_read(), ctx), else: null_arg()),
-        if(k > 0, do: resolve_buf(s.b_id, arg_read(), ctx), else: null_arg()),
-        if(has_res?, do: resolve_buf(s.res_id, arg_read(), ctx), else: null_arg()),
-        resolve_buf(s.out_id, arg_write(), ctx)
-      ]
+          part_kid = select_gemm_part_kernel(x_is_f32?, s.rhs_type, s.trans_b?)
+          {red_kid, red_inpl} = select_splitk_reduce_kernel(s.type)
+          {bm, bn} = if x_is_f32?, do: {32, 32}, else: {64, 64}
 
-      params =
-        <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
-          u32!(flags)::unsigned-little-32, u32!(batch)::unsigned-little-32,
-          u32!(m * k)::unsigned-little-32, u32!(k * n)::unsigned-little-32,
-          u32!(m * n)::unsigned-little-32>>
+          encode_gemm_splitk_pair(
+            part_kid,
+            red_kid,
+            red_inpl,
+            bm,
+            bn,
+            m,
+            n,
+            k,
+            sk,
+            part_off,
+            part_len,
+            has_res?,
+            a_arg,
+            b_arg,
+            res_arg,
+            out_arg
+          )
 
-      [pack_cmd(kid, no_inplace(), no_alias(), no_alias(), 0, grid, tg, args, params)]
+        _ ->
+          flags =
+            bit(x_is_f32?, 0) |||
+              bit(s.trans_b?, 1) |||
+              bit(has_res?, 2) |||
+              bit(out_is_half?, 3) |||
+              bit(w_is_f16?, 4)
+
+          {kid, grid, tg} =
+            if use_gemv? do
+              if m == 1 and n <= 512 and k >= 1024 do
+                {k_bf16_gemv_f32(), {n, 1, batch}, {128, 1, 1}}
+              else
+                {k_bf16_gemv_f32(), {ceil_div(n, 2), 1, batch}, {64, 1, 1}}
+              end
+            else
+              _ = i32_nonneg!(m)
+              _ = i32_nonneg!(n)
+              _ = i32_nonneg!(k)
+              {k_bf16_gemm_f32(), {ceil_div(n, 32), ceil_div(m, 32), batch}, {128, 1, 1}}
+            end
+
+          args = [
+            if(k > 0, do: resolve_buf(s.a_id, arg_read(), ctx), else: null_arg()),
+            if(k > 0, do: resolve_buf(s.b_id, arg_read(), ctx), else: null_arg()),
+            if(has_res?, do: resolve_buf(s.res_id, arg_read(), ctx), else: null_arg()),
+            resolve_buf(s.out_id, arg_write(), ctx)
+          ]
+
+          params =
+            <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32,
+              u32!(k)::unsigned-little-32, u32!(flags)::unsigned-little-32,
+              u32!(batch)::unsigned-little-32, u32!(m * k)::unsigned-little-32,
+              u32!(k * n)::unsigned-little-32, u32!(m * n)::unsigned-little-32>>
+
+          [pack_cmd(kid, no_inplace(), no_alias(), no_alias(), 0, grid, tg, args, params)]
+      end
     end
   end
 
@@ -1191,6 +1260,102 @@ defmodule DarkFlameMaster.Metal4Plan.Encode.GemmQuant do
         {kid, inpl, {ceil_div(n, bn), ceil_div(m, bm), 1}, {128, 1, 1}}
     end
   end
+
+  defp encode_gemm_splitk_pair(
+         part_kid,
+         red_kid,
+         red_inpl,
+         bm,
+         bn,
+         m,
+         n,
+         k,
+         sk,
+         part_off,
+         part_len,
+         has_res?,
+         a_arg,
+         b_arg,
+         res_arg,
+         out_arg
+       ) do
+    part_w = make_arg(space_scratch(), arg_write(), 0, part_off, part_len)
+    part_r = make_arg(space_scratch(), arg_read(), 0, part_off, part_len)
+
+    part_params =
+      <<u32!(m)::unsigned-little-32, u32!(n)::unsigned-little-32, u32!(k)::unsigned-little-32,
+        u32!(sk)::unsigned-little-32, 1::unsigned-little-32, 0::unsigned-little-32,
+        0::unsigned-little-32, 0::unsigned-little-32>>
+
+    part_cmd =
+      pack_cmd(
+        part_kid,
+        no_inplace(),
+        no_alias(),
+        no_alias(),
+        0,
+        {ceil_div(n, bn), ceil_div(m, bm), sk},
+        {128, 1, 1},
+        [a_arg, b_arg, part_w],
+        part_params
+      )
+
+    total_elems = u32!(m * n)
+    red_gx = ceil_div(ceil_div(total_elems, 4), 256)
+    red_args = [part_r, res_arg, out_arg]
+
+    red_params =
+      <<total_elems::unsigned-little-32, u32!(sk)::unsigned-little-32,
+        bool_u32(has_res?)::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32,
+        0::unsigned-little-32, 0::unsigned-little-32, 0::unsigned-little-32>>
+
+    red_cmd =
+      if has_res? do
+        pack_cmd(
+          red_kid,
+          red_inpl,
+          1,
+          2,
+          flag_null_alias_a_on_inpl(),
+          {red_gx, 1, 1},
+          {256, 1, 1},
+          red_args,
+          red_params
+        )
+      else
+        pack_cmd(
+          red_kid,
+          no_inplace(),
+          no_alias(),
+          no_alias(),
+          0,
+          {red_gx, 1, 1},
+          {256, 1, 1},
+          red_args,
+          red_params
+        )
+      end
+
+    [part_cmd, red_cmd]
+  end
+
+  defp select_gemm_part_kernel(false, {:bf, 16}, true), do: k_gemm_nt_bf16_part()
+  defp select_gemm_part_kernel(false, {:bf, 16}, false), do: k_gemm_nn_bf16_part()
+  defp select_gemm_part_kernel(false, {:f, 16}, true), do: k_gemm_nt_f16_part()
+  defp select_gemm_part_kernel(false, {:f, 16}, false), do: k_gemm_nn_f16_part()
+  defp select_gemm_part_kernel(true, {:bf, 16}, true), do: k_gemm_f32a_nt_bf16_part()
+  defp select_gemm_part_kernel(true, {:bf, 16}, false), do: k_gemm_f32a_nn_bf16_part()
+  defp select_gemm_part_kernel(true, {:f, 16}, true), do: k_gemm_f32a_nt_f16_part()
+  defp select_gemm_part_kernel(true, {:f, 16}, false), do: k_gemm_f32a_nn_f16_part()
+
+  defp select_splitk_reduce_kernel({:bf, 16}),
+    do: {k_splitk_reduce_bf16(), k_splitk_reduce_bf16_inplace()}
+
+  defp select_splitk_reduce_kernel({:f, 16}),
+    do: {k_splitk_reduce_f16(), k_splitk_reduce_f16_inplace()}
+
+  defp select_splitk_reduce_kernel({:f, 32}),
+    do: {k_splitk_reduce_f32(), k_splitk_reduce_f32_inplace()}
 
   defp wide_tile_ok?(m, n, batch, ctx) do
     min_tgs = max(ctx.gpu_core_count * 2, 1)

@@ -737,6 +737,26 @@ defmodule DarkFlameMaster.Metal4Plan.ABI do
   defmacro k_q2_pass2_rerank_w4g64_bf16, do: @k_q2_pass2_rerank_w4g64_bf16
   @k_q2_pass2_rerank_w4g64_f16 329
   defmacro k_q2_pass2_rerank_w4g64_f16, do: @k_q2_pass2_rerank_w4g64_f16
+  @k_gemm_nt_bf16_part 330
+  defmacro k_gemm_nt_bf16_part, do: @k_gemm_nt_bf16_part
+  @k_gemm_nn_bf16_part 331
+  defmacro k_gemm_nn_bf16_part, do: @k_gemm_nn_bf16_part
+  @k_gemm_nt_f16_part 332
+  defmacro k_gemm_nt_f16_part, do: @k_gemm_nt_f16_part
+  @k_gemm_nn_f16_part 333
+  defmacro k_gemm_nn_f16_part, do: @k_gemm_nn_f16_part
+  @k_splitk_reduce_f32 334
+  defmacro k_splitk_reduce_f32, do: @k_splitk_reduce_f32
+  @k_splitk_reduce_f32_inplace 335
+  defmacro k_splitk_reduce_f32_inplace, do: @k_splitk_reduce_f32_inplace
+  @k_gemm_f32a_nt_bf16_part 336
+  defmacro k_gemm_f32a_nt_bf16_part, do: @k_gemm_f32a_nt_bf16_part
+  @k_gemm_f32a_nn_bf16_part 337
+  defmacro k_gemm_f32a_nn_bf16_part, do: @k_gemm_f32a_nn_bf16_part
+  @k_gemm_f32a_nt_f16_part 338
+  defmacro k_gemm_f32a_nt_f16_part, do: @k_gemm_f32a_nt_f16_part
+  @k_gemm_f32a_nn_f16_part 339
+  defmacro k_gemm_f32a_nn_f16_part, do: @k_gemm_f32a_nn_f16_part
 
   @zero_arg <<0::unsigned-8, 0::unsigned-8, 0::unsigned-little-16, 0::unsigned-little-32,
               0::unsigned-little-64, 0::unsigned-little-64>>

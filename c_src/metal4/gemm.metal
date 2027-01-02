@@ -4,6 +4,24 @@
  * Group B: Dense NAX matmul2d (NT & NN, 2D and batched 3D)
  * ========================================================================= */
 
+__attribute__((always_inline)) static inline uint2 dfm_gemm_tile_coord(
+    uint2 tgid,
+    uint tiles_m,
+    uint tiles_n,
+    uint bm
+) {
+    if (tiles_n > 1u && tiles_n <= 4u && tiles_m >= 8u) {
+        /* Narrow-N: schedule all N-tiles of each M-row concurrently so large A stays hot in SLC. */
+        uint lin = tgid.x * tiles_m + tgid.y;
+        uint tm = lin / tiles_n;
+        uint tn = lin - tm * tiles_n;
+        return uint2(tn, tm);
+    }
+    return (tiles_m >= (2048u / bm))
+        ? dfm_swizzle_tile_2d(tgid, tiles_m, tiles_n, bm)
+        : tgid;
+}
+
 template <typename T, int BM, int BN, bool TRANS_B, bool INPLACE>
 __attribute__((always_inline)) static inline void dfm_gemm_nax_impl(
     const device T *A,
@@ -22,9 +40,7 @@ __attribute__((always_inline)) static inline void dfm_gemm_nax_impl(
     uint tiles_m = (M + uint(BM) - 1u) / uint(BM);
     uint tiles_n = (N + uint(BN) - 1u) / uint(BN);
     if (tgid.x >= tiles_n || tgid.y >= tiles_m) return;
-    uint2 swiz = (tiles_m >= (2048u / uint(BM)))
-        ? dfm_swizzle_tile_2d(tgid.xy, tiles_m, tiles_n, uint(BM))
-        : tgid.xy;
+    uint2 swiz = dfm_gemm_tile_coord(tgid.xy, tiles_m, tiles_n, uint(BM));
     uint m0 = swiz.y * uint(BM);
     uint n0 = swiz.x * uint(BN);
     if (m0 >= M || n0 >= N) return;
@@ -492,21 +508,115 @@ __attribute__((noinline)) static void dfm_bf16_gemm_f32_half_a(
     auto c_coop = op.template get_destination_cooperative_tensor<decltype(A_tile), decltype(B_tile), float>();
     op.run(A_tile, B_tile, c_coop);
 
-    for (uint i = 0u; i < c_coop.get_capacity(); ++i) {
-        if (c_coop.is_valid_element(i)) {
-            auto idx = c_coop.get_multidimensional_index(i);
-            uint r = m0 + uint(idx[1]);
-            uint c = n0 + uint(idx[0]);
-            if (r < M && c < N) {
-                ulong o_idx = ulong(r) * ulong(N) + ulong(c);
-                float v = c_coop[i];
-                if (out_is_half) {
-                    if (has_res) v += float(reinterpret_cast<const device T_W *>(res_b)[o_idx]);
-                    reinterpret_cast<device T_W *>(out_b)[o_idx] = T_W(v);
-                } else {
-                    if (has_res) v += reinterpret_cast<const device float *>(res_b)[o_idx];
-                    reinterpret_cast<device float *>(out_b)[o_idx] = v;
+    if (!out_is_half) {
+        auto C_dev = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+            reinterpret_cast<device float *>(out_b), dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+        );
+        auto mC = C_dev.slice(int32_t(n0), int32_t(m0));
+        if (has_res) {
+            auto R_dev = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device float *>(reinterpret_cast<const device float *>(res_b)),
+                dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+            );
+            auto r_coop = op.template get_destination_cooperative_tensor<decltype(A_tile), decltype(B_tile), float>();
+            r_coop.load(R_dev.slice(int32_t(n0), int32_t(m0)));
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                if (c_coop.is_valid_element(i)) c_coop[i] += r_coop[i];
+            }
+        }
+        c_coop.store(mC);
+    } else {
+        auto C_dev = tensor<device T_W, dextents<int32_t, 2>, tensor_inline>(
+            reinterpret_cast<device T_W *>(out_b), dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+        );
+        auto mC = C_dev.slice(int32_t(n0), int32_t(m0));
+        auto outT = op.template get_destination_cooperative_tensor<decltype(A_tile), decltype(B_tile), T_W>();
+        if (c_coop.get_capacity() == outT.get_capacity()) {
+            if (has_res) {
+                auto R_dev = tensor<device T_W, dextents<int32_t, 2>, tensor_inline>(
+                    const_cast<device T_W *>(reinterpret_cast<const device T_W *>(res_b)),
+                    dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+                );
+                outT.load(R_dev.slice(int32_t(n0), int32_t(m0)));
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                    if (c_coop.is_valid_element(i)) outT[i] = T_W(c_coop[i] + float(outT[i]));
                 }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                    if (c_coop.is_valid_element(i)) outT[i] = T_W(c_coop[i]);
+                }
+            }
+            outT.store(mC);
+        } else {
+            for (uint i = 0u; i < c_coop.get_capacity(); ++i) {
+                if (c_coop.is_valid_element(i)) {
+                    auto idx = c_coop.get_multidimensional_index(i);
+                    uint r = m0 + uint(idx[1]);
+                    uint c = n0 + uint(idx[0]);
+                    if (r < M && c < N) {
+                        ulong o_idx = ulong(r) * ulong(N) + ulong(c);
+                        float v = c_coop[i];
+                        if (has_res) v += float(reinterpret_cast<const device T_W *>(res_b)[o_idx]);
+                        reinterpret_cast<device T_W *>(out_b)[o_idx] = T_W(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <typename T_W, bool TRANS_B>
+__attribute__((always_inline)) static inline void dfm_stage_b_f32_tile(
+    const device T_W *Bb,
+    threadgroup float *smem_b,
+    uint N,
+    uint K,
+    uint n0,
+    uint k0,
+    uint tid
+) {
+    constexpr uint B_STRIDE = 36u;
+    using WVec4 = vec<T_W, 4>;
+
+    if constexpr (TRANS_B) {
+        uint lr = tid >> 2;
+        uint lc = (tid & 3u) * 8u;
+        uint gn = n0 + lr;
+        threadgroup float *dst = smem_b + lr * B_STRIDE + lc;
+        if (gn < N) {
+            const device T_W *src = Bb + ulong(gn) * ulong(K) + ulong(k0 + lc);
+            if (k0 + lc + 8u <= K && ((ulong(src) & 15ul) == 0ul)) {
+                uint4 raw = *reinterpret_cast<const device uint4 *>(src);
+                *reinterpret_cast<threadgroup float4 *>(dst) = float4(as_type<WVec4>(raw.xy));
+                *reinterpret_cast<threadgroup float4 *>(dst + 4u) = float4(as_type<WVec4>(raw.zw));
+            } else {
+                for (uint j = 0u; j < 8u; j++) {
+                    uint gk = k0 + lc + j;
+                    dst[j] = (gk < K) ? float(Bb[ulong(gn) * ulong(K) + ulong(gk)]) : 0.0f;
+                }
+            }
+        } else {
+            *reinterpret_cast<threadgroup float4 *>(dst) = float4(0.0f);
+            *reinterpret_cast<threadgroup float4 *>(dst + 4u) = float4(0.0f);
+        }
+    } else {
+        /* Coalesce 32 contiguous N columns per simdgroup while transposing into smem_b[cn, rk]. */
+        uint cn = tid & 31u;
+        uint rk0 = tid >> 5;
+        uint gn = n0 + cn;
+        threadgroup float *dst_col = smem_b + cn * B_STRIDE;
+        if (gn < N) {
+            for (uint j = 0u; j < 8u; j++) {
+                uint rk = rk0 + j * 4u;
+                uint gk = k0 + rk;
+                dst_col[rk] = (gk < K) ? float(Bb[ulong(gk) * ulong(N) + ulong(gn)]) : 0.0f;
+            }
+        } else {
+            for (uint j = 0u; j < 8u; j++) {
+                dst_col[rk0 + j * 4u] = 0.0f;
             }
         }
     }
@@ -549,30 +659,13 @@ __attribute__((noinline)) static void dfm_bf16_gemm_f32_float_a(
     auto A_proto = A_dev.slice(0, int32_t(m0));
     auto B_slice = B_smem.template slice<BK, BN>(0, 0);
     auto c_coop = op.template get_destination_cooperative_tensor<decltype(A_proto), decltype(B_slice), float>();
-    for (uint i = 0u; i < c_coop.get_capacity(); ++i) {
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
         if (c_coop.is_valid_element(i)) c_coop[i] = 0.0f;
     }
 
-    uint lr = tid >> 2;
-    uint lc = (tid & 3u) * 8u;
-    uint gn = n0 + lr;
-
     for (uint k0 = 0u; k0 < K; k0 += uint(BK)) {
-        threadgroup float *dst = smem_b + lr * uint(B_STRIDE) + lc;
-        if (gn < N) {
-            for (uint j = 0u; j < 8u; j++) {
-                uint gk = k0 + lc + j;
-                if (gk < K) {
-                    ulong b_idx = TRANS_B ? (ulong(gn) * ulong(K) + ulong(gk))
-                                          : (ulong(gk) * ulong(N) + ulong(gn));
-                    dst[j] = float(Bb[b_idx]);
-                } else {
-                    dst[j] = 0.0f;
-                }
-            }
-        } else {
-            for (uint j = 0u; j < 8u; j++) dst[j] = 0.0f;
-        }
+        dfm_stage_b_f32_tile<T_W, TRANS_B>(Bb, smem_b, N, K, n0, k0, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         auto A_tile = A_dev.slice(int32_t(k0), int32_t(m0));
@@ -580,20 +673,60 @@ __attribute__((noinline)) static void dfm_bf16_gemm_f32_float_a(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    for (uint i = 0u; i < c_coop.get_capacity(); ++i) {
-        if (c_coop.is_valid_element(i)) {
-            auto idx = c_coop.get_multidimensional_index(i);
-            uint r = m0 + uint(idx[1]);
-            uint c = n0 + uint(idx[0]);
-            if (r < M && c < N) {
-                ulong o_idx = ulong(r) * ulong(N) + ulong(c);
-                float v = c_coop[i];
-                if (out_is_half) {
-                    if (has_res) v += float(reinterpret_cast<const device T_W *>(res_b)[o_idx]);
-                    reinterpret_cast<device T_W *>(out_b)[o_idx] = T_W(v);
-                } else {
-                    if (has_res) v += reinterpret_cast<const device float *>(res_b)[o_idx];
-                    reinterpret_cast<device float *>(out_b)[o_idx] = v;
+    if (!out_is_half) {
+        auto C_dev = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+            reinterpret_cast<device float *>(out_b), dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+        );
+        auto mC = C_dev.slice(int32_t(n0), int32_t(m0));
+        if (has_res) {
+            auto R_dev = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+                const_cast<device float *>(reinterpret_cast<const device float *>(res_b)),
+                dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+            );
+            auto r_coop = op.template get_destination_cooperative_tensor<decltype(A_proto), decltype(B_slice), float>();
+            r_coop.load(R_dev.slice(int32_t(n0), int32_t(m0)));
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                if (c_coop.is_valid_element(i)) c_coop[i] += r_coop[i];
+            }
+        }
+        c_coop.store(mC);
+    } else {
+        auto C_dev = tensor<device T_W, dextents<int32_t, 2>, tensor_inline>(
+            reinterpret_cast<device T_W *>(out_b), dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+        );
+        auto mC = C_dev.slice(int32_t(n0), int32_t(m0));
+        auto outT = op.template get_destination_cooperative_tensor<decltype(A_proto), decltype(B_slice), T_W>();
+        if (c_coop.get_capacity() == outT.get_capacity()) {
+            if (has_res) {
+                auto R_dev = tensor<device T_W, dextents<int32_t, 2>, tensor_inline>(
+                    const_cast<device T_W *>(reinterpret_cast<const device T_W *>(res_b)),
+                    dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+                );
+                outT.load(R_dev.slice(int32_t(n0), int32_t(m0)));
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                    if (c_coop.is_valid_element(i)) outT[i] = T_W(c_coop[i] + float(outT[i]));
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+                    if (c_coop.is_valid_element(i)) outT[i] = T_W(c_coop[i]);
+                }
+            }
+            outT.store(mC);
+        } else {
+            for (uint i = 0u; i < c_coop.get_capacity(); ++i) {
+                if (c_coop.is_valid_element(i)) {
+                    auto idx = c_coop.get_multidimensional_index(i);
+                    uint r = m0 + uint(idx[1]);
+                    uint c = n0 + uint(idx[0]);
+                    if (r < M && c < N) {
+                        ulong o_idx = ulong(r) * ulong(N) + ulong(c);
+                        float v = c_coop[i];
+                        if (has_res) v += float(reinterpret_cast<const device T_W *>(res_b)[o_idx]);
+                        reinterpret_cast<device T_W *>(out_b)[o_idx] = T_W(v);
+                    }
                 }
             }
         }
@@ -619,7 +752,9 @@ kernel void dfm_m4_bf16_gemm_f32(
     uint tiles_n = (N + 31u) / 32u;
     if (tgid.x >= tiles_n || tgid.y >= tiles_m) return;
 
-    uint2 swiz = dfm_swizzle_tile_2d(tgid.xy, tiles_m, tiles_n, 32u);
+    uint2 swiz = (tiles_n > 1u && tiles_n <= 4u && tiles_m >= 8u)
+        ? dfm_gemm_tile_coord(tgid.xy, tiles_m, tiles_n, 32u)
+        : dfm_swizzle_tile_2d(tgid.xy, tiles_m, tiles_n, 32u);
     uint m0 = swiz.y * 32u;
     uint n0 = swiz.x * 32u;
     if (m0 >= M || n0 >= N) return;
@@ -684,4 +819,260 @@ kernel void dfm_m4_bf16_gemm_f32(
             else         dfm_bf16_gemm_f32_float_a<bfloat, false>(Ab, Bb, res_b, out_b, smem_b, M, N, K, m0, n0, has_res, out_is_half, tid);
         }
     }
+}
+
+/* =========================================================================
+ * Group B3: Split-K Narrow-N Dense & Mixed GEMM Partials + F32 Reduction
+ * ========================================================================= */
+
+template <typename T, bool TRANS_B>
+__attribute__((always_inline)) static inline void dfm_gemm_nax_part_impl(
+    const device T *A,
+    const device T *B,
+    device float *part_out,
+    constant GemmParams &p,
+    uint3 tgid
+) {
+    constexpr uint BM = 64u;
+    constexpr uint BN = 64u;
+    constexpr uint BK = 64u;
+
+    uint M = p.M;
+    uint N = p.N;
+    uint K = p.K;
+    uint split_k = p.epilogue;
+    uint sk_id = tgid.z;
+    if (sk_id >= split_k || M == 0u || N == 0u || K == 0u) return;
+
+    uint tiles_m = (M + BM - 1u) >> 6;
+    uint tiles_n = (N + BN - 1u) >> 6;
+    if (tgid.x >= tiles_n || tgid.y >= tiles_m) return;
+
+    uint2 coord = dfm_gemm_tile_coord(tgid.xy, tiles_m, tiles_n, BM);
+    uint m0 = coord.y * BM;
+    uint n0 = coord.x * BN;
+    if (m0 >= M || n0 >= N) return;
+
+    uint k_chunks = (K + BK - 1u) >> 6;
+    uint c_begin = (sk_id * k_chunks) / split_k;
+    uint c_end = ((sk_id + 1u) * k_chunks) / split_k;
+    uint k_begin = c_begin << 6;
+    uint k_end = min(c_end << 6, K);
+
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), int(BN), int(BK),
+        false, TRANS_B, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto A_dev = tensor<device T, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device T *>(A), dextents<int32_t, 2>{int32_t(K), int32_t(M)}
+    );
+    auto B_dev = tensor<device T, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device T *>(B),
+        TRANS_B ? dextents<int32_t, 2>{int32_t(K), int32_t(N)}
+                : dextents<int32_t, 2>{int32_t(N), int32_t(K)}
+    );
+
+    auto A_proto = A_dev.slice(0, int32_t(m0));
+    auto B_proto = TRANS_B ? B_dev.slice(0, int32_t(n0)) : B_dev.slice(int32_t(n0), 0);
+    auto c_coop = op.template get_destination_cooperative_tensor<decltype(A_proto), decltype(B_proto), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+        if (c_coop.is_valid_element(i)) c_coop[i] = 0.0f;
+    }
+
+    for (uint k0 = k_begin; k0 < k_end; k0 += BK) {
+        auto A_tile = A_dev.slice(int32_t(k0), int32_t(m0));
+        auto B_tile = TRANS_B ? B_dev.slice(int32_t(k0), int32_t(n0))
+                              : B_dev.slice(int32_t(n0), int32_t(k0));
+        op.run(A_tile, B_tile, c_coop);
+    }
+
+    device float *P_slice = part_out + ulong(sk_id) * ulong(M) * ulong(N);
+    auto P_dev = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        P_slice, dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+    );
+    c_coop.store(P_dev.slice(int32_t(n0), int32_t(m0)));
+}
+
+#define DEFINE_GEMM_PART(NAME, T, TB)                                                     \
+kernel void dfm_m4_gemm_##NAME##_part(                                                    \
+    const device T *A [[buffer(0)]],                                                      \
+    const device T *B [[buffer(1)]],                                                      \
+    device float *part_out [[buffer(2)]],                                                 \
+    constant GemmParams &p [[buffer(3)]],                                                 \
+    uint3 tgid [[threadgroup_position_in_grid]]                                           \
+) {                                                                                       \
+    dfm_gemm_nax_part_impl<T, TB>(A, B, part_out, p, tgid);                               \
+}
+
+DEFINE_GEMM_PART(nt_bf16, bfloat, true)
+DEFINE_GEMM_PART(nn_bf16, bfloat, false)
+DEFINE_GEMM_PART(nt_f16,  half,   true)
+DEFINE_GEMM_PART(nn_f16,  half,   false)
+
+template <typename T_W, bool TRANS_B>
+__attribute__((always_inline)) static inline void dfm_gemm_f32a_part_impl(
+    const device float *A,
+    const device T_W *B,
+    device float *part_out,
+    constant GemmParams &p,
+    threadgroup float *smem_b,
+    uint3 tgid,
+    uint tid
+) {
+    constexpr int BM = 32;
+    constexpr int BN = 32;
+    constexpr int BK = 32;
+    constexpr int B_STRIDE = BK + 4;
+
+    uint M = p.M;
+    uint N = p.N;
+    uint K = p.K;
+    uint split_k = p.epilogue;
+    uint sk_id = tgid.z;
+    if (sk_id >= split_k || M == 0u || N == 0u || K == 0u) return;
+
+    uint tiles_m = (M + 31u) >> 5;
+    uint tiles_n = (N + 31u) >> 5;
+    if (tgid.x >= tiles_n || tgid.y >= tiles_m) return;
+
+    uint2 coord = dfm_gemm_tile_coord(tgid.xy, tiles_m, tiles_n, 32u);
+    uint m0 = coord.y * 32u;
+    uint n0 = coord.x * 32u;
+    if (m0 >= M || n0 >= N) return;
+
+    uint k_chunks = (K + 31u) >> 5;
+    uint c_begin = (sk_id * k_chunks) / split_k;
+    uint c_end = ((sk_id + 1u) * k_chunks) / split_k;
+    uint k_begin = c_begin << 5;
+    uint k_end = min(c_end << 5, K);
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, BK,
+        false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto A_dev = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device float *>(A), dextents<int32_t, 2>{int32_t(K), int32_t(M)}
+    );
+    auto B_smem = tensor<threadgroup float, extents<int32_t, B_STRIDE, BN>, tensor_inline>(
+        smem_b, extents<int32_t, B_STRIDE, BN>()
+    );
+    auto A_proto = A_dev.slice(0, int32_t(m0));
+    auto B_slice = B_smem.template slice<BK, BN>(0, 0);
+    auto c_coop = op.template get_destination_cooperative_tensor<decltype(A_proto), decltype(B_slice), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0u; i < c_coop.get_capacity(); ++i) {
+        if (c_coop.is_valid_element(i)) c_coop[i] = 0.0f;
+    }
+
+    for (uint k0 = k_begin; k0 < k_end; k0 += uint(BK)) {
+        dfm_stage_b_f32_tile<T_W, TRANS_B>(B, smem_b, N, K, n0, k0, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto A_tile = A_dev.slice(int32_t(k0), int32_t(m0));
+        op.run(A_tile, B_slice, c_coop);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float *P_slice = part_out + ulong(sk_id) * ulong(M) * ulong(N);
+    auto P_dev = tensor<device float, dextents<int32_t, 2>, tensor_inline>(
+        P_slice, dextents<int32_t, 2>{int32_t(N), int32_t(M)}
+    );
+    c_coop.store(P_dev.slice(int32_t(n0), int32_t(m0)));
+}
+
+#define DEFINE_GEMM_F32A_PART(NAME, T_W, TB)                                              \
+kernel void dfm_m4_gemm_f32a_##NAME##_part(                                               \
+    const device float *A [[buffer(0)]],                                                  \
+    const device T_W *B [[buffer(1)]],                                                    \
+    device float *part_out [[buffer(2)]],                                                 \
+    constant GemmParams &p [[buffer(3)]],                                                 \
+    uint3 tgid [[threadgroup_position_in_grid]],                                          \
+    uint tid [[thread_index_in_threadgroup]]                                              \
+) {                                                                                       \
+    threadgroup float smem_b[32 * 36];                                                    \
+    dfm_gemm_f32a_part_impl<T_W, TB>(A, B, part_out, p, smem_b, tgid, tid);               \
+}
+
+DEFINE_GEMM_F32A_PART(nt_bf16, bfloat, true)
+DEFINE_GEMM_F32A_PART(nn_bf16, bfloat, false)
+DEFINE_GEMM_F32A_PART(nt_f16,  half,   true)
+DEFINE_GEMM_F32A_PART(nn_f16,  half,   false)
+
+template <bool INPLACE>
+__attribute__((always_inline)) static inline void dfm_splitk_reduce_f32_impl(
+    const device float *part,
+    const device float *res,
+    device float *out,
+    constant SplitkReduceParams &p,
+    uint gid
+) {
+    uint total = p.total_elems;
+    uint sk = p.split_k;
+    ulong idx = ulong(gid) * 4ul;
+    if (idx >= ulong(total)) return;
+
+    bool has_res = INPLACE || (p.epilogue == 1u);
+    bool vec_ok = ((total & 3u) == 0u) && (idx + 4ul <= ulong(total)) &&
+                  ((ulong(part) & 15ul) == 0ul) &&
+                  ((ulong(out) & 15ul) == 0ul) &&
+                  (!has_res || INPLACE || ((ulong(res) & 15ul) == 0ul));
+
+    if (vec_ok) {
+        float4 acc = float4(0.0f);
+        ulong tot4 = ulong(total) >> 2;
+        ulong i4 = idx >> 2;
+        const device float4 *p4 = reinterpret_cast<const device float4 *>(part);
+        for (uint s = 0u; s < sk; s++) {
+            acc += p4[ulong(s) * tot4 + i4];
+        }
+        if constexpr (INPLACE) {
+            acc += *reinterpret_cast<const device float4 *>(out + idx);
+        } else if (has_res) {
+            acc += *reinterpret_cast<const device float4 *>(res + idx);
+        }
+        *reinterpret_cast<device float4 *>(out + idx) = acc;
+    } else {
+        for (uint j = 0u; j < 4u; j++) {
+            ulong c = idx + ulong(j);
+            if (c < ulong(total)) {
+                float acc = 0.0f;
+                for (uint s = 0u; s < sk; s++) {
+                    acc += part[ulong(s) * ulong(total) + c];
+                }
+                if constexpr (INPLACE) {
+                    acc += out[c];
+                } else if (has_res) {
+                    acc += res[c];
+                }
+                out[c] = acc;
+            }
+        }
+    }
+}
+
+kernel void dfm_m4_splitk_reduce_f32(
+    const device float *part [[buffer(0)]],
+    const device float *res [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant SplitkReduceParams &p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    dfm_splitk_reduce_f32_impl<false>(part, res, out, p, gid);
+}
+
+kernel void dfm_m4_splitk_reduce_f32_inplace(
+    const device float *part [[buffer(0)]],
+    const device float *res [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant SplitkReduceParams &p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    dfm_splitk_reduce_f32_impl<true>(part, res, out, p, gid);
 }
